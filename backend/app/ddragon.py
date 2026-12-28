@@ -147,6 +147,18 @@ FALLBACK_TREES: dict[int, str] = {
     8400: "Resolve",
 }
 
+STAT_SHARDS: dict[int, str] = {
+    5008: "Adaptive Force",
+    5005: "Attack Speed",
+    5007: "Ability Haste",
+    5001: "Health Scaling",
+    5011: "Health",
+    5010: "Move Speed",
+    5013: "Tenacity & Slow Resist",
+    5002: "Armor",
+    5003: "Magic Resist",
+}
+
 
 class DDragonClient:
     """Caches Data Dragon version, champions, items, and runes."""
@@ -156,6 +168,7 @@ class DDragonClient:
         self.champions: dict[int, dict[str, Any]] = dict(FALLBACK_CHAMPIONS)
         self.items: dict[int, dict[str, Any]] = dict(FALLBACK_ITEMS)
         self.keystones: dict[int, dict[str, Any]] = dict(FALLBACK_KEYSTONES)
+        self.runes: dict[int, dict[str, Any]] = dict(FALLBACK_KEYSTONES)
         self.trees: dict[int, str] = dict(FALLBACK_TREES)
         self._loaded_remote: bool = False
 
@@ -223,10 +236,47 @@ class DDragonClient:
                         "slot_type": slot_type,
                     }
                 self.items = parsed_items
+                await self._load_runes(client)
                 self._loaded_remote = True
-                logger.info("Loaded Data Dragon %s (%d champs, %d items)", self.version, len(self.champions), len(self.items))
+                logger.info(
+                    "Loaded Data Dragon %s (%d champs, %d items, %d runes)",
+                    self.version,
+                    len(self.champions),
+                    len(self.items),
+                    len(self.runes),
+                )
         except (httpx.HTTPError, ValueError, KeyError) as exc:
             logger.warning("Data Dragon refresh failed (%s); using fallback metadata %s", exc, self.version)
+
+    async def _load_runes(self, client: httpx.AsyncClient) -> None:
+        runes_resp = await client.get(
+            f"https://ddragon.leagueoflegends.com/cdn/{self.version}/data/en_US/runesReforged.json"
+        )
+        runes_resp.raise_for_status()
+        parsed_trees: dict[int, str] = dict(FALLBACK_TREES)
+        parsed_keystones: dict[int, dict[str, Any]] = dict(FALLBACK_KEYSTONES)
+        parsed_runes: dict[int, dict[str, Any]] = dict(FALLBACK_KEYSTONES)
+        for tree in runes_resp.json():
+            tree_id = int(tree["id"])
+            tree_name = str(tree["name"])
+            parsed_trees[tree_id] = tree_name
+            for slot_idx, slot in enumerate(tree.get("slots", [])):
+                for rune in slot.get("runes", []):
+                    rid = int(rune["id"])
+                    icon_path = str(rune.get("icon", ""))
+                    meta = {
+                        "id": rid,
+                        "name": str(rune["name"]),
+                        "icon_url": f"https://ddragon.leagueoflegends.com/cdn/img/{icon_path}" if icon_path else "",
+                        "tree_id": tree_id,
+                        "tree_name": tree_name,
+                    }
+                    parsed_runes[rid] = meta
+                    if slot_idx == 0:
+                        parsed_keystones[rid] = meta
+        self.trees = parsed_trees
+        self.keystones = parsed_keystones
+        self.runes = parsed_runes
 
     def get_champion(self, champion_id: int) -> dict[str, Any]:
         meta = self.champions.get(champion_id)
@@ -261,8 +311,15 @@ class DDragonClient:
     def get_keystone(self, keystone_id: int) -> dict[str, Any]:
         return self.keystones.get(
             keystone_id,
-            {"id": keystone_id, "name": f"Rune {keystone_id}", "tree_id": 0, "tree_name": "Unknown"},
+            self.get_rune(keystone_id),
         )
+
+    def get_rune(self, rune_id: int) -> dict[str, Any]:
+        if rune_id in self.runes:
+            return self.runes[rune_id]
+        if rune_id in STAT_SHARDS:
+            return {"id": rune_id, "name": STAT_SHARDS[rune_id], "icon_url": "", "tree_id": 0, "tree_name": "Shard"}
+        return {"id": rune_id, "name": f"Rune {rune_id}", "icon_url": "", "tree_id": 0, "tree_name": "Unknown"}
 
     def get_tree_name(self, tree_id: int) -> str:
         return self.trees.get(tree_id, f"Tree {tree_id}")

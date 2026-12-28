@@ -253,39 +253,85 @@ def aggregate_item_slots_conditioned(
     return rows_out, len(full_intersection)
 
 
+def _agg_rune_column(
+    df: pd.DataFrame,
+    col: str,
+    kind: str,
+    base_wr: float,
+    total: int,
+    min_games: int,
+    eb_prior: float,
+) -> list[dict[str, Any]]:
+    if col not in df.columns:
+        return []
+    sub = df[df[col].notna() & (df[col].astype(float) > 0)]
+    if sub.empty:
+        return []
+    g = sub.groupby(col, as_index=False).agg(games=("win", "count"), wins=("win", "sum"))
+    g = g[g["games"] >= max(3, min_games)]
+    if g.empty:
+        return []
+    g["pick_rate"] = g["games"] / max(1, total)
+    g["wr"] = g["wins"] / g["games"]
+    g["wpa"] = (g["games"] / (g["games"] + eb_prior)) * (g["wr"] - base_wr)
+    g = g.sort_values("games", ascending=False).head(6)
+    out: list[dict[str, Any]] = []
+    for _, r in g.iterrows():
+        rid = int(r[col])
+        if kind == "tree":
+            name, icon_url = ddragon.get_tree_name(rid), ""
+        else:
+            meta = ddragon.get_keystone(rid) if kind == "keystone" else ddragon.get_rune(rid)
+            name, icon_url = str(meta["name"]), str(meta.get("icon_url", ""))
+        out.append({
+            "id": rid,
+            "name": name,
+            "icon_url": icon_url,
+            "games": int(r["games"]),
+            "pick_rate": round(float(r["pick_rate"]) * 100.0, 2),
+            "wpa": round(float(r["wpa"]) * 100.0, 2),
+        })
+    return out
+
+
 def aggregate_rune_wpa(
     participants_df: pd.DataFrame,
     min_games: int = 15,
     eb_prior: float = 40.0,
-) -> dict[str, list[dict[str, Any]]]:
-    """Compute baseline-adjusted delta for keystones and secondary trees."""
+) -> dict[str, Any]:
+    """Compute baseline-adjusted delta for keystones, secondary trees, minor runes, and stat shards."""
     if participants_df.empty:
-        return {"keystones": [], "secondary_trees": []}
+        return {"keystones": [], "secondary_trees": [], "primary_minors": [], "secondary_minors": [], "stat_shards": []}
 
     base_wr = float(participants_df["win"].astype(float).mean())
     total = len(participants_df)
 
-    def _agg(col: str, kind: str) -> list[dict[str, Any]]:
-        g = participants_df.groupby(col, as_index=False).agg(games=("win", "count"), wins=("win", "sum"))
-        g = g[g["games"] >= max(3, min_games)]
-        if g.empty:
-            return []
-        g["pick_rate"] = g["games"] / max(1, total)
-        g["wr"] = g["wins"] / g["games"]
-        g["wpa"] = (g["games"] / (g["games"] + eb_prior)) * (g["wr"] - base_wr)
-        g = g.sort_values("games", ascending=False).head(6)
-        return [
-            {
-                "id": int(r[col]),
-                "name": ddragon.get_keystone(int(r[col]))["name"] if kind == "keystone" else ddragon.get_tree_name(int(r[col])),
-                "games": int(r["games"]),
-                "pick_rate": round(float(r["pick_rate"]) * 100.0, 2),
-                "wpa": round(float(r["wpa"]) * 100.0, 2),
-            }
-            for _, r in g.iterrows()
-        ]
+    primary_minors = [
+        {"label": f"Row {idx}", "items": _agg_rune_column(participants_df, f"primary_rune_{idx}", "rune", base_wr, total, min_games, eb_prior)}
+        for idx in (1, 2, 3)
+    ]
+    primary_minors = [g for g in primary_minors if g["items"]]
+
+    sec_frames = [
+        participants_df[[c, "win"]].rename(columns={c: "_sec_rune"})
+        for c in ("secondary_rune_1", "secondary_rune_2")
+        if c in participants_df.columns
+    ]
+    secondary_minors: list[dict[str, Any]] = []
+    if sec_frames:
+        sec_df = pd.concat(sec_frames, ignore_index=True)
+        secondary_minors = _agg_rune_column(sec_df, "_sec_rune", "rune", base_wr, total, min_games, eb_prior)
+
+    stat_shards = [
+        {"label": label, "items": _agg_rune_column(participants_df, col, "rune", base_wr, total, min_games, eb_prior)}
+        for label, col in (("Offense", "stat_offense"), ("Flex", "stat_flex"), ("Defense", "stat_defense"))
+    ]
+    stat_shards = [g for g in stat_shards if g["items"]]
 
     return {
-        "keystones": _agg("keystone_id", "keystone"),
-        "secondary_trees": _agg("secondary_tree_id", "tree"),
+        "keystones": _agg_rune_column(participants_df, "keystone_id", "keystone", base_wr, total, min_games, eb_prior),
+        "secondary_trees": _agg_rune_column(participants_df, "secondary_tree_id", "tree", base_wr, total, min_games, eb_prior),
+        "primary_minors": primary_minors,
+        "secondary_minors": secondary_minors,
+        "stat_shards": stat_shards,
     }

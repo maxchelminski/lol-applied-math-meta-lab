@@ -50,9 +50,15 @@ export interface ItemSlotRow {
 export interface RuneWPA {
   id: number;
   name: string;
+  icon_url?: string;
   games: number;
   pick_rate: number;
   wpa: number;
+}
+
+export interface RuneGroup {
+  label: string;
+  items: RuneWPA[];
 }
 
 export interface ScalingPoint {
@@ -108,6 +114,9 @@ export interface ChampionDetailResponse {
   runes: {
     keystones: RuneWPA[];
     secondary_trees: RuneWPA[];
+    primary_minors?: RuneGroup[];
+    secondary_minors?: RuneWPA[];
+    stat_shards?: RuneGroup[];
   };
   scaling: {
     archetype: string;

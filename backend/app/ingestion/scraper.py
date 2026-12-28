@@ -64,8 +64,13 @@ def _parse_participants(
         tid = int(p["teamId"])
         enemy = team_tags[200 if tid == 100 else 100]
         styles = p.get("perks", {}).get("styles", [])
-        ks_id = int(styles[0]["selections"][0].get("perk", 8010)) if styles and styles[0].get("selections") else 8010
+        prim_sel = styles[0].get("selections", []) if styles else []
+        sec_sel = styles[1].get("selections", []) if len(styles) > 1 else []
+        stat_perks = p.get("perks", {}).get("statPerks", {}) or {}
+        ks_id = int(prim_sel[0].get("perk", 8010)) if prim_sel else 8010
         sec_id = int(styles[1].get("style", 8400)) if len(styles) > 1 else 8400
+        def _sel_id(sels: list[dict[str, Any]], idx: int) -> int:
+            return int(sels[idx].get("perk", 0)) if len(sels) > idx else 0
         row = {
             "match_id": match_id,
             "match_date": match_date,
@@ -84,6 +89,14 @@ def _parse_participants(
             "cs": int(p.get("totalMinionsKilled", 0) + p.get("neutralMinionsKilled", 0)),
             "keystone_id": ks_id,
             "secondary_tree_id": sec_id,
+            "primary_rune_1": _sel_id(prim_sel, 1),
+            "primary_rune_2": _sel_id(prim_sel, 2),
+            "primary_rune_3": _sel_id(prim_sel, 3),
+            "secondary_rune_1": _sel_id(sec_sel, 0),
+            "secondary_rune_2": _sel_id(sec_sel, 1),
+            "stat_offense": int(stat_perks.get("offense", 0) or 0),
+            "stat_flex": int(stat_perks.get("flex", 0) or 0),
+            "stat_defense": int(stat_perks.get("defense", 0) or 0),
             "mastery_points": 0,
             "champ_games_played": 1,
             "enemy_armor_heavy": enemy["armor_heavy"],
@@ -418,7 +431,8 @@ async def scrape_region(
         if not match or match.get("info", {}).get("gameDuration", 0) < 900:
             continue
         m, p, it, sc, pr = parse_match_and_timeline(match, await client.get_timeline(region, mid), region, tier)
-        for prow in p:
+        # Cap mastery lookups to 2 players/match so platform rate limits never bottleneck scraping
+        for prow in random.sample(p, min(2, len(p))):
             if prow["puuid"]:
                 prow["mastery_points"] = await client.get_champion_mastery_points(region, prow["puuid"], prow["champion_id"])
         matches_buf.append(m)
