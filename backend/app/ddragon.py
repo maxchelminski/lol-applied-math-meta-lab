@@ -206,11 +206,13 @@ class DDragonClient:
                         continue
                     gold = int(entry.get("gold", {}).get("total", 0))
                     tags = entry.get("tags", [])
+                    into_ids = entry.get("into") or []
+                    is_ornn_base = bool(into_ids) and all(int(x) >= 7000 for x in into_ids if str(x).isdigit())
                     if "Boots" in tags and gold >= 900:
                         slot_type = "boots"
                     elif gold <= 500 and ("Lane" in tags or "Jungle" in tags or iid in (1054, 1055, 1056, 3865)):
                         slot_type = "starting"
-                    elif gold >= 2000 and not entry.get("into"):
+                    elif iid == 3041 or (gold >= 2000 and (not into_ids or is_ornn_base)):
                         slot_type = "completed"
                     else:
                         slot_type = "component"
@@ -223,7 +225,7 @@ class DDragonClient:
                 self.items = parsed_items
                 self._loaded_remote = True
                 logger.info("Loaded Data Dragon %s (%d champs, %d items)", self.version, len(self.champions), len(self.items))
-        except Exception as exc:
+        except (httpx.HTTPError, ValueError, KeyError) as exc:
             logger.warning("Data Dragon refresh failed (%s); using fallback metadata %s", exc, self.version)
 
     def get_champion(self, champion_id: int) -> dict[str, Any]:

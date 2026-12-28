@@ -15,14 +15,16 @@ export function Sparkline({
     return <span className="text-[11px] text-zinc-600">—</span>;
   }
 
-  const min = Math.min(...values, -0.4);
-  const max = Math.max(...values, 0.4);
-  const range = Math.max(max - min, 0.01);
+  // Fixed symmetric domain so sparkline heights are directly comparable across rows
+  const min = -1.0;
+  const max = 1.0;
+  const range = 2.0;
   const pad = 2;
 
   const pts = values.map((v, i) => {
+    const clamped = Math.max(min, Math.min(max, v));
     const x = pad + (i / (values.length - 1)) * (width - pad * 2);
-    const y = pad + (1 - (v - min) / range) * (height - pad * 2);
+    const y = pad + (1 - (clamped - min) / range) * (height - pad * 2);
     return `${x.toFixed(1)},${y.toFixed(1)}`;
   });
 

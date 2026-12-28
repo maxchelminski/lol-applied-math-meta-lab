@@ -1,6 +1,6 @@
 "use client";
 
-import { useMemo, useRef, useState } from "react";
+import { useMemo, useState } from "react";
 import { Check, Loader2, X } from "lucide-react";
 import type { ItemSlotRow, ItemWPA } from "@/lib/api";
 
@@ -22,7 +22,7 @@ const CONTEXT_OPTIONS: { value: string; label: string }[] = [
   { value: "all", label: "All" },
   { value: "ahead", label: "Ahead" },
   { value: "behind", label: "Behind" },
-  { value: "vs_tank", label: "Vs Tank" },
+  { value: "vs_tank", label: "Vs Heavy AD" },
   { value: "vs_ap", label: "Vs AP" },
   { value: "vs_healing", label: "Vs Healing" },
 ];
@@ -39,9 +39,9 @@ function wpaColorClass(wpa: number): string {
 }
 
 function formatWPA(val: number): string {
-  if (val > 0) return `+${val.toFixed(2)}`;
-  if (val < 0) return val.toFixed(2);
-  return "0.00";
+  if (val > 0) return `+${val.toFixed(1)}%`;
+  if (val < 0) return `${val.toFixed(1)}%`;
+  return "0.0%";
 }
 
 function renderSlotTitle(slotIndex: number, fallbackLabel: string) {
@@ -74,13 +74,241 @@ interface HoveredState {
   y: number;
 }
 
+function ItemTooltip({
+  hovered,
+  tooltipStyle,
+}: {
+  hovered: HoveredState;
+  tooltipStyle: React.CSSProperties;
+}) {
+  return (
+    <div
+      style={tooltipStyle}
+      className="pointer-events-none fixed z-50 rounded-xl border border-white/[0.12] bg-[#141824]/98 p-3 shadow-2xl shadow-black/70 backdrop-blur-xl"
+    >
+      <div className="mb-2 flex items-center gap-2.5 border-b border-white/[0.07] pb-2">
+        {hovered.item.icon_url ? (
+          <img src={hovered.item.icon_url} alt={hovered.item.name} className="h-8 w-8 shrink-0 rounded-[5px] object-cover ring-1 ring-white/15" />
+        ) : (
+          <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-[5px] bg-white/[0.06] text-[10px] font-semibold text-zinc-400">
+            {hovered.item.name.slice(0, 2)}
+          </div>
+        )}
+        <div className="min-w-0">
+          <div className="truncate text-xs font-semibold text-white">{hovered.item.name}</div>
+          <div className="text-[10.5px] text-zinc-400">{hovered.slotLabel}</div>
+        </div>
+      </div>
+      <div className="space-y-1.5 text-[11.5px]">
+        <div className="flex items-center justify-between gap-3">
+          <span className="text-zinc-400">Win Rate Added</span>
+          <span className={`font-mono font-semibold ${wpaColorClass(hovered.item.wpa)}`}>
+            {formatWPA(hovered.item.wpa)}
+            <span className="ml-1 text-[10.5px] font-normal text-zinc-500">± {hovered.item.ci95.toFixed(1)}%</span>
+          </span>
+        </div>
+        {hovered.item.initial_wp !== undefined && (
+          <div className="flex items-center justify-between gap-3">
+            <span className="text-zinc-400">Win Rate Before Buying</span>
+            <span className="font-mono text-zinc-200">{hovered.item.initial_wp.toFixed(1)}%</span>
+          </div>
+        )}
+        {hovered.item.initial_wp !== undefined && hovered.item.initial_wp >= 53 && (
+          <div className="rounded bg-amber-500/10 px-1.5 py-0.5 text-[10px] text-amber-300 ring-1 ring-amber-400/20">
+            Usually bought when already ahead
+          </div>
+        )}
+        <div className="flex items-center justify-between gap-3">
+          <span className="text-zinc-400">Overall Win Rate</span>
+          <span className="font-mono text-zinc-200">{hovered.item.win_rate.toFixed(1)}%</span>
+        </div>
+        <div className="flex items-center justify-between gap-3">
+          <span className="text-zinc-400">Pick Rate</span>
+          <span className="font-mono text-zinc-200">{hovered.item.pick_rate.toFixed(2)}%</span>
+        </div>
+        <div className="flex items-center justify-between gap-3">
+          <span className="text-zinc-400">Games</span>
+          <span className="font-mono text-zinc-300">{hovered.item.games.toLocaleString()}</span>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function buildOrderedSlots(slots: ItemSlotRow[]): ItemSlotRow[] {
+  const byIndex = new Map<number, ItemSlotRow>();
+  for (const s of slots) byIndex.set(s.slot_index, s);
+  return [
+    ...SLOT_ORDER.map((idx) => byIndex.get(idx)).filter(
+      (r): r is ItemSlotRow => Boolean(r && r.items.length > 0)
+    ),
+    ...slots.filter((s) => !SLOT_ORDER.includes(s.slot_index) && s.items.length > 0),
+  ];
+}
+
+function orderSelectedEntries(
+  selectedItems: Record<number, number> | undefined,
+  itemMetaMap: Map<number, { name: string; icon_url: string }>
+) {
+  if (!selectedItems) return [];
+  const slotRank = (idx: number) => {
+    const pos = SLOT_ORDER.indexOf(idx);
+    return pos === -1 ? 99 : pos;
+  };
+  return Object.entries(selectedItems)
+    .map(([slotStr, itemId]) => ({ slotIndex: Number(slotStr), itemId, meta: itemMetaMap.get(itemId) }))
+    .sort((a, b) => slotRank(a.slotIndex) - slotRank(b.slotIndex));
+}
+
+function computeTooltipStyle(hovered: HoveredState | null) {
+  if (!hovered) return undefined;
+  const width = 236;
+  const pad = 12;
+  const vw = typeof window !== "undefined" ? window.innerWidth : 1280;
+  const left = Math.min(Math.max(hovered.x - width / 2, pad), vw - width - pad);
+  const placeBelow = hovered.y < 156;
+  return {
+    left: `${left}px`,
+    top: placeBelow ? `${hovered.y + 128}px` : `${hovered.y - 10}px`,
+    transform: placeBelow ? "none" : "translateY(-100%)",
+    width: `${width}px`,
+  };
+}
+
+function ItemHeaderBar({
+  title,
+  subtitle,
+  showContextBar,
+  context,
+  onContextChange,
+  sortBy,
+  setSortBy,
+}: {
+  title: string;
+  subtitle?: string;
+  showContextBar: boolean;
+  context: string;
+  onContextChange?: (ctx: string) => void;
+  sortBy: "pick_rate" | "wpa";
+  setSortBy: (v: "pick_rate" | "wpa") => void;
+}) {
+  return (
+    <div className="flex flex-wrap items-end justify-between gap-3">
+      <div>
+        <h2 className="text-[15px] font-semibold tracking-tight text-zinc-100">{title}</h2>
+        {subtitle && <p className="mt-0.5 text-xs text-zinc-500">{subtitle}</p>}
+      </div>
+      <div className="flex flex-wrap items-center gap-2">
+        {showContextBar && (
+          <div className="inline-flex items-center rounded-lg bg-[#0e1118] p-0.5 text-xs ring-1 ring-white/[0.08]">
+            {CONTEXT_OPTIONS.map((opt) => (
+              <button
+                key={opt.value}
+                type="button"
+                onClick={() => onContextChange?.(opt.value)}
+                className={`rounded-md px-2.5 py-1 transition-all cursor-pointer ${
+                  context === opt.value
+                    ? "bg-indigo-500/20 font-medium text-indigo-300 ring-1 ring-indigo-400/30"
+                    : "text-zinc-400 hover:text-zinc-100"
+                }`}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+        )}
+        <div className="inline-flex items-center rounded-lg bg-[#0e1118] p-0.5 text-xs ring-1 ring-white/[0.08]">
+          <span className="px-2 text-[11px] text-zinc-500">Sort</span>
+          {(["pick_rate", "wpa"] as const).map((mode) => (
+            <button
+              key={mode}
+              type="button"
+              onClick={() => setSortBy(mode)}
+              className={`rounded-md px-2.5 py-1 transition-all cursor-pointer ${
+                sortBy === mode
+                  ? mode === "wpa"
+                    ? "bg-emerald-500/18 font-medium text-emerald-300"
+                    : "bg-white/[0.12] font-medium text-white"
+                  : "text-zinc-400 hover:text-zinc-100"
+              }`}
+            >
+              {mode === "wpa" ? "WPA" : "Pick Rate"}
+            </button>
+          ))}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function ConditionedChipBar({
+  entries,
+  conditionedMatches,
+  onToggleItem,
+  onClearSelected,
+}: {
+  entries: { slotIndex: number; itemId: number; meta?: { name: string; icon_url: string } }[];
+  conditionedMatches: number | null;
+  onToggleItem?: (slotIndex: number, itemId: number) => void;
+  onClearSelected?: () => void;
+}) {
+  return (
+    <div className="flex flex-wrap items-center gap-2 rounded-lg border border-emerald-500/20 bg-emerald-500/[0.05] px-3 py-2 text-xs">
+      <span className="font-medium text-emerald-300/90">Conditioned on:</span>
+      <div className="flex flex-wrap items-center gap-1.5">
+        {entries.map(({ slotIndex, itemId, meta }) => (
+          <span
+            key={`${slotIndex}-${itemId}`}
+            className="inline-flex items-center gap-1.5 rounded-md border border-emerald-400/25 bg-[#0e1118] py-0.5 pl-1 pr-1.5 text-[11.5px] text-zinc-100"
+          >
+            {meta?.icon_url ? (
+              <img src={meta.icon_url} alt={meta.name} className="h-4 w-4 rounded-[3px] object-cover ring-1 ring-white/10" />
+            ) : (
+              <span className="flex h-4 w-4 items-center justify-center rounded-[3px] bg-white/[0.06] text-[8px] font-medium text-zinc-400">
+                {(meta?.name ?? "#").slice(0, 1)}
+              </span>
+            )}
+            <span className="max-w-[120px] truncate font-medium">{meta?.name ?? `Item ${itemId}`}</span>
+            {onToggleItem && (
+              <button
+                type="button"
+                aria-label={`Remove ${meta?.name ?? `item ${itemId}`}`}
+                onClick={() => onToggleItem(slotIndex, itemId)}
+                className="ml-0.5 rounded p-0.5 text-zinc-400 transition-colors hover:bg-white/[0.08] hover:text-white cursor-pointer"
+              >
+                <X className="h-3 w-3" />
+              </button>
+            )}
+          </span>
+        ))}
+      </div>
+      <div className="ml-auto flex items-center gap-3">
+        {conditionedMatches !== null && (
+          <span className="font-mono tabular-nums text-[11.5px] text-emerald-300/90">
+            {conditionedMatches.toLocaleString()} games
+          </span>
+        )}
+        {onClearSelected && (
+          <button
+            type="button"
+            onClick={onClearSelected}
+            className="rounded-md px-2 py-0.5 text-[11px] font-medium text-zinc-400 ring-1 ring-white/[0.08] transition-colors hover:bg-white/[0.06] hover:text-white cursor-pointer"
+          >
+            Clear all
+          </button>
+        )}
+      </div>
+    </div>
+  );
+}
+
 export function ItemWPATable({
   slots,
   context = "all",
   onContextChange,
   showContextBar = true,
-  title = "Item Build Matrix",
-  subtitle = "Causal Win Probability Added (WPA) per completed slot",
+  title = "Item Power (Win Rate Added)",
+  subtitle = "How much each item helps you win compared to similar games at the same gold & time",
   selectedItems,
   onToggleItem,
   onClearSelected,
@@ -89,52 +317,23 @@ export function ItemWPATable({
 }: ItemWPATableProps) {
   const [sortBy, setSortBy] = useState<"pick_rate" | "wpa">("pick_rate");
   const [hovered, setHovered] = useState<HoveredState | null>(null);
-  const itemMetaCache = useRef<Map<number, { name: string; icon_url: string }>>(
-    new Map()
-  );
 
-  // Keep item metadata cached so chips retain icon & name across conditional updates
-  for (const slot of slots) {
-    for (const item of slot.items) {
-      itemMetaCache.current.set(item.item_id, {
-        name: item.name,
-        icon_url: item.icon_url,
-      });
-    }
-  }
-
-  const orderedSlots = useMemo(() => {
-    const byIndex = new Map<number, ItemSlotRow>();
-    for (const s of slots) byIndex.set(s.slot_index, s);
-
-    const ordered: ItemSlotRow[] = [];
-    for (const idx of SLOT_ORDER) {
-      const row = byIndex.get(idx);
-      if (row && row.items.length > 0) ordered.push(row);
-    }
-    // Include any unexpected slot indices at the end
-    for (const s of slots) {
-      if (!SLOT_ORDER.includes(s.slot_index) && s.items.length > 0) {
-        ordered.push(s);
+  const itemMetaMap = useMemo(() => {
+    const map = new Map<number, { name: string; icon_url: string }>();
+    for (const slot of slots) {
+      for (const item of slot.items) {
+        map.set(item.item_id, { name: item.name, icon_url: item.icon_url });
       }
     }
-    return ordered;
+    return map;
   }, [slots]);
 
-  const selectedEntries = useMemo(() => {
-    if (!selectedItems) return [];
-    const entries = Object.entries(selectedItems).map(([slotStr, itemId]) => ({
-      slotIndex: Number(slotStr),
-      itemId,
-      meta: itemMetaCache.current.get(itemId),
-    }));
-    entries.sort((a, b) => {
-      const ia = SLOT_ORDER.indexOf(a.slotIndex);
-      const ib = SLOT_ORDER.indexOf(b.slotIndex);
-      return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib);
-    });
-    return entries;
-  }, [selectedItems, slots]);
+  const orderedSlots = useMemo(() => buildOrderedSlots(slots), [slots]);
+
+  const selectedEntries = useMemo(
+    () => orderSelectedEntries(selectedItems, itemMetaMap),
+    [selectedItems, itemMetaMap]
+  );
 
   const isInteractive = Boolean(onToggleItem);
 
@@ -156,140 +355,27 @@ export function ItemWPATable({
     setHovered(null);
   };
 
-  const tooltipStyle = useMemo(() => {
-    if (!hovered) return undefined;
-    const width = 236;
-    const pad = 12;
-    const vw = typeof window !== "undefined" ? window.innerWidth : 1280;
-    const left = Math.min(Math.max(hovered.x - width / 2, pad), vw - width - pad);
-    const placeBelow = hovered.y < 156;
-    return {
-      left: `${left}px`,
-      top: placeBelow ? `${hovered.y + 128}px` : `${hovered.y - 10}px`,
-      transform: placeBelow ? "none" : "translateY(-100%)",
-      width: `${width}px`,
-    };
-  }, [hovered]);
+  const tooltipStyle = useMemo(() => computeTooltipStyle(hovered), [hovered]);
 
   return (
     <section className="space-y-3">
-      {/* Header / Controls */}
-      <div className="flex flex-wrap items-end justify-between gap-3">
-        <div>
-          <h2 className="text-[15px] font-semibold tracking-tight text-zinc-100">
-            {title}
-          </h2>
-          {subtitle && (
-            <p className="mt-0.5 text-xs text-zinc-500">{subtitle}</p>
-          )}
-        </div>
+      <ItemHeaderBar
+        title={title}
+        subtitle={subtitle}
+        showContextBar={showContextBar}
+        context={context}
+        onContextChange={onContextChange}
+        sortBy={sortBy}
+        setSortBy={setSortBy}
+      />
 
-        <div className="flex flex-wrap items-center gap-2">
-          {showContextBar && (
-            <div className="inline-flex items-center rounded-lg bg-[#0e1118] p-0.5 text-xs ring-1 ring-white/[0.08]">
-              {CONTEXT_OPTIONS.map((opt) => {
-                const active = context === opt.value;
-                return (
-                  <button
-                    key={opt.value}
-                    type="button"
-                    onClick={() => onContextChange?.(opt.value)}
-                    className={`rounded-md px-2.5 py-1 transition-all cursor-pointer ${
-                      active
-                        ? "bg-indigo-500/20 font-medium text-indigo-300 ring-1 ring-indigo-400/30"
-                        : "text-zinc-400 hover:text-zinc-100"
-                    }`}
-                  >
-                    {opt.label}
-                  </button>
-                );
-              })}
-            </div>
-          )}
-
-          {/* Sort Toggle */}
-          <div className="inline-flex items-center rounded-lg bg-[#0e1118] p-0.5 text-xs ring-1 ring-white/[0.08]">
-            <span className="px-2 text-[11px] text-zinc-500">Sort</span>
-            <button
-              type="button"
-              onClick={() => setSortBy("pick_rate")}
-              className={`rounded-md px-2.5 py-1 transition-all cursor-pointer ${
-                sortBy === "pick_rate"
-                  ? "bg-white/[0.12] font-medium text-white"
-                  : "text-zinc-400 hover:text-zinc-100"
-              }`}
-            >
-              Pick Rate
-            </button>
-            <button
-              type="button"
-              onClick={() => setSortBy("wpa")}
-              className={`rounded-md px-2.5 py-1 transition-all cursor-pointer ${
-                sortBy === "wpa"
-                  ? "bg-emerald-500/18 font-medium text-emerald-300"
-                  : "text-zinc-400 hover:text-zinc-100"
-              }`}
-            >
-              WPA
-            </button>
-          </div>
-        </div>
-      </div>
-
-      {/* Conditioned-on chip bar */}
       {selectedEntries.length > 0 && (
-        <div className="flex flex-wrap items-center gap-2 rounded-lg border border-emerald-500/20 bg-emerald-500/[0.05] px-3 py-2 text-xs">
-          <span className="font-medium text-emerald-300/90">Conditioned on:</span>
-          <div className="flex flex-wrap items-center gap-1.5">
-            {selectedEntries.map(({ slotIndex, itemId, meta }) => (
-              <span
-                key={`${slotIndex}-${itemId}`}
-                className="inline-flex items-center gap-1.5 rounded-md border border-emerald-400/25 bg-[#0e1118] py-0.5 pl-1 pr-1.5 text-[11.5px] text-zinc-100"
-              >
-                {meta?.icon_url ? (
-                  <img
-                    src={meta.icon_url}
-                    alt={meta.name}
-                    className="h-4 w-4 rounded-[3px] object-cover ring-1 ring-white/10"
-                  />
-                ) : (
-                  <span className="flex h-4 w-4 items-center justify-center rounded-[3px] bg-white/[0.06] text-[8px] font-medium text-zinc-400">
-                    {(meta?.name ?? "#").slice(0, 1)}
-                  </span>
-                )}
-                <span className="max-w-[120px] truncate font-medium">
-                  {meta?.name ?? `Item ${itemId}`}
-                </span>
-                {onToggleItem && (
-                  <button
-                    type="button"
-                    aria-label={`Remove ${meta?.name ?? `item ${itemId}`}`}
-                    onClick={() => onToggleItem(slotIndex, itemId)}
-                    className="ml-0.5 rounded p-0.5 text-zinc-400 transition-colors hover:bg-white/[0.08] hover:text-white cursor-pointer"
-                  >
-                    <X className="h-3 w-3" />
-                  </button>
-                )}
-              </span>
-            ))}
-          </div>
-          <div className="ml-auto flex items-center gap-3">
-            {conditionedMatches !== null && conditionedMatches !== undefined && (
-              <span className="font-mono tabular-nums text-[11.5px] text-emerald-300/90">
-                {conditionedMatches.toLocaleString()} games
-              </span>
-            )}
-            {onClearSelected && (
-              <button
-                type="button"
-                onClick={onClearSelected}
-                className="rounded-md px-2 py-0.5 text-[11px] font-medium text-zinc-400 ring-1 ring-white/[0.08] transition-colors hover:bg-white/[0.06] hover:text-white cursor-pointer"
-              >
-                Clear all
-              </button>
-            )}
-          </div>
-        </div>
+        <ConditionedChipBar
+          entries={selectedEntries}
+          conditionedMatches={conditionedMatches ?? null}
+          onToggleItem={onToggleItem}
+          onClearSelected={onClearSelected}
+        />
       )}
 
       {/* Horizontal Slot Strips */}
@@ -427,80 +513,7 @@ export function ItemWPATable({
       </div>
 
       {/* Fixed-position floating tooltip (never clipped by overflow-x-auto) */}
-      {hovered && tooltipStyle && (
-        <div
-          style={tooltipStyle}
-          className="pointer-events-none fixed z-50 rounded-xl border border-white/[0.12] bg-[#141824]/98 p-3 shadow-2xl shadow-black/70 backdrop-blur-xl"
-        >
-          <div className="mb-2 flex items-center gap-2.5 border-b border-white/[0.07] pb-2">
-            {hovered.item.icon_url ? (
-              <img
-                src={hovered.item.icon_url}
-                alt={hovered.item.name}
-                className="h-8 w-8 shrink-0 rounded-[5px] object-cover ring-1 ring-white/15"
-              />
-            ) : (
-              <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-[5px] bg-white/[0.06] text-[10px] font-semibold text-zinc-400">
-                {hovered.item.name.slice(0, 2)}
-              </div>
-            )}
-            <div className="min-w-0">
-              <div className="truncate text-xs font-semibold text-white">
-                {hovered.item.name}
-              </div>
-              <div className="text-[10.5px] text-zinc-400">
-                {hovered.slotLabel}
-              </div>
-            </div>
-          </div>
-
-          <div className="space-y-1.5 text-[11.5px]">
-            <div className="flex items-center justify-between gap-3">
-              <span className="text-zinc-400">ΔW (WPA)</span>
-              <span
-                className={`font-mono font-semibold ${wpaColorClass(
-                  hovered.item.wpa
-                )}`}
-              >
-                {formatWPA(hovered.item.wpa)}
-                <span className="ml-1 text-[10.5px] font-normal text-zinc-500">
-                  ± {hovered.item.ci95.toFixed(2)}
-                </span>
-              </span>
-            </div>
-
-            {hovered.item.initial_wp !== undefined && (
-              <div className="flex items-center justify-between gap-3">
-                <span className="text-zinc-400">Initial WP (W)</span>
-                <span className="font-mono text-zinc-200">
-                  {hovered.item.initial_wp.toFixed(2)}%
-                </span>
-              </div>
-            )}
-
-            <div className="flex items-center justify-between gap-3">
-              <span className="text-zinc-400">Raw WR</span>
-              <span className="font-mono text-zinc-200">
-                {hovered.item.win_rate.toFixed(2)}%
-              </span>
-            </div>
-
-            <div className="flex items-center justify-between gap-3">
-              <span className="text-zinc-400">Pick Rate</span>
-              <span className="font-mono text-zinc-200">
-                {hovered.item.pick_rate.toFixed(2)}%
-              </span>
-            </div>
-
-            <div className="flex items-center justify-between gap-3">
-              <span className="text-zinc-400">Games</span>
-              <span className="font-mono text-zinc-300">
-                {hovered.item.games.toLocaleString()}
-              </span>
-            </div>
-          </div>
-        </div>
-      )}
+      {hovered && tooltipStyle && <ItemTooltip hovered={hovered} tooltipStyle={tooltipStyle} />}
     </section>
   );
 }

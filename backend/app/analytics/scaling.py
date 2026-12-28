@@ -1,13 +1,9 @@
-"""Causal / instantaneous minute-by-minute scaling curves (MachineLoLing 2026 style).
+"""Instantaneous scaling curves (MachineLoLing 2026 style).
 
-Implements Joseph Zinski's 2026 methodology (video 6mW51fHz7yk):
-  - Instead of raw win-rate-by-game-length (confounded by early leads snowballing)
-    or distant match outcome residuals (future-outcome leakage), measure each
-    champion's instantaneous win-probability velocity:
-        Δw_t = w_blind(s_{t+1}) - w_blind(s_t)   [% WR / min]
-  - Center by the role-minute baseline so 0.0%/min = average champion in that role.
-  - Classify into MachineLoLing's 5 exact curve shapes:
-    Rising, Falling, U-Shaped, Inverted-U, Flat.
+Computes out-of-fold blind win-probability velocity:
+    Δw_t = (w_blind(s_{t+1}) - w_blind(s_t)) / Δt   [% WR / min]
+Centered by (role, minute) baseline so 0.0%/min = average champion in that role.
+Also supports grouping the already-debiased Δw_t by champion level (Lv 1–18).
 """
 
 from __future__ import annotations
@@ -17,65 +13,151 @@ from typing import Any
 import numpy as np
 import pandas as pd
 from sklearn.ensemble import HistGradientBoostingClassifier
+from sklearn.model_selection import GroupKFold
+
+SCALING_FEATURES = [
+    "minute",
+    "gold_diff",
+    "xp_diff",
+    "avg_rank_num",
+    "level_diff",
+    "turret_diff",
+    "dragon_diff",
+    "baron_diff",
+    "grub_diff",
+]
+
+
+def _build_scaling_features(df: pd.DataFrame) -> pd.DataFrame:
+    out = pd.DataFrame(index=df.index)
+    for col in SCALING_FEATURES:
+        out[col] = df[col].astype(float).fillna(0.0) if col in df.columns else 0.0
+    return out
+
+
+def _predict_oof_state_wp(df: pd.DataFrame) -> np.ndarray:
+    """Fit blind state WP on 1 row per (match_id, minute) via GroupKFold for antisymmetry."""
+    # Deduplicate to 1 canonical perspective per (match_id, minute)
+    canon = df.drop_duplicates(subset=["match_id", "minute"]).reset_index(drop=True)
+    X_c = _build_scaling_features(canon)
+    y_c = canon["actual_win"].astype(int).to_numpy()
+    groups = canon["match_id"].astype(str).to_numpy()
+    n_matches = len(np.unique(groups))
+
+    wp_c = np.full(len(canon), 0.5, dtype=float)
+    n_splits = min(5, n_matches)
+    if n_splits >= 2 and len(np.unique(y_c)) >= 2:
+        gkf = GroupKFold(n_splits=n_splits)
+        for tr_idx, va_idx in gkf.split(X_c, y_c, groups):
+            if len(np.unique(y_c[tr_idx])) < 2:
+                continue
+            model = HistGradientBoostingClassifier(
+                max_depth=4,
+                max_iter=100,
+                learning_rate=0.06,
+                l2_regularization=2.5,
+                random_state=42,
+            )
+            model.fit(X_c.iloc[tr_idx], y_c[tr_idx])
+            wp_c[va_idx] = np.clip(model.predict_proba(X_c.iloc[va_idx])[:, 1], 0.02, 0.98)
+    elif len(np.unique(y_c)) >= 2:
+        model = HistGradientBoostingClassifier(max_depth=4, max_iter=80, learning_rate=0.06, l2_regularization=2.5, random_state=42)
+        model.fit(X_c, y_c)
+        wp_c = np.clip(model.predict_proba(X_c)[:, 1], 0.02, 0.98)
+
+    # Map back antisymmetrically: same sign as canonical row gets wp_c, opposite side gets 1 - wp_c
+    canon_map = canon[["match_id", "minute", "gold_diff"]].copy()
+    canon_map["_canon_wp"] = wp_c
+    canon_map["_canon_win"] = y_c
+    merged = df[["match_id", "minute", "actual_win"]].merge(canon_map, on=["match_id", "minute"], how="left")
+    same_team = merged["actual_win"].astype(int).to_numpy() == merged["_canon_win"].fillna(0).astype(int).to_numpy()
+    c_wp = merged["_canon_wp"].fillna(0.5).to_numpy(dtype=float)
+    return np.asarray(np.where(same_team, c_wp, 1.0 - c_wp), dtype=float)
 
 
 def train_and_score_scaling(scaling_df: pd.DataFrame) -> pd.DataFrame:
+    """Score leak-free ΔWP/min, dropping final frames instead of jumping to actual_win."""
     if scaling_df.empty:
         return scaling_df
 
-    df = scaling_df.copy()
-    features = ["minute", "gold_diff", "xp_diff", "avg_rank_num"]
-    X = df[features].astype(float).fillna(0.0)
-    y = df["actual_win"].astype(int).values
-
+    df = scaling_df.reset_index(drop=True).copy()
+    y = df["actual_win"].astype(int).to_numpy()
     if len(np.unique(y)) < 2 or len(df) < 100:
         return df
 
-    model = HistGradientBoostingClassifier(
-        max_depth=4,
-        max_iter=100,
-        learning_rate=0.06,
-        l2_regularization=2.5,
-        random_state=42,
-    )
-    model.fit(X, y)
-    exp_wp = np.clip(model.predict_proba(X)[:, 1], 0.02, 0.98)
-    raw_res = y.astype(float) - exp_wp
+    wp_t = _predict_oof_state_wp(df)
+    df["expected_wp"] = np.round(wp_t, 4)
+    df["wp_t"] = np.round(wp_t, 4)
+    df["causal_power_residual"] = np.round(y.astype(float) - wp_t, 4)
 
-    df["expected_wp"] = np.round(exp_wp, 4)
-    if "causal_power_residual" in df.columns and df["causal_power_residual"].abs().sum() > 0:
-        df["causal_power_residual"] = np.round(0.6 * df["causal_power_residual"].astype(float) + 0.4 * raw_res, 4)
-    else:
-        df["causal_power_residual"] = np.round(raw_res, 4)
+    df = df.sort_values(["match_id", "champion_id", "role", "minute"]).reset_index(drop=True)
+    grp = df.groupby(["match_id", "champion_id", "role"])
+    next_wp = grp["wp_t"].shift(-1)
+    next_min = grp["minute"].shift(-1)
 
-    # Ensure delta_wp_per_min is centered by (role, minute) baseline
-    if "delta_wp_per_min" in df.columns:
-        role_min_base = df.groupby(["role", "minute"])["delta_wp_per_min"].transform("mean")
-        df["delta_wp_per_min"] = np.round(df["delta_wp_per_min"].astype(float) - role_min_base.values, 5)
+    has_next = next_wp.notna() & next_min.notna()
+    wp_next = np.where(has_next, next_wp.fillna(df["wp_t"]), df["wp_t"])
+    dt_min = np.where(has_next, (next_min.fillna(df["minute"]) - df["minute"]).clip(lower=1.0), 1.0)
+    raw_vel = np.where(has_next, np.clip((wp_next - df["wp_t"]) / dt_min, -0.15, 0.15), np.nan)
+
+    df["wp_t_plus_1"] = np.round(wp_next, 4)
+    vel_series = pd.Series(raw_vel, index=df.index)
+    role_min_base = vel_series.groupby([df["role"], df["minute"]]).transform("mean")
+    # Fill final frames with 0.0 velocity (excluded from aggregation cleanly) or keep centered only where valid
+    centered = (vel_series - role_min_base).fillna(0.0)
+    df["delta_wp_per_min"] = np.round(centered, 5)
     return df
 
 
 def classify_curve_shape(points: list[dict[str, Any]], key: str = "power_per_min") -> str:
-    """Classify power curve into MachineLoLing's 5 exact shapes."""
+    """Classify power curve into 5 shapes: Rising, Falling, U-Shaped, Inverted-U, Flat."""
     if len(points) < 3:
         return "Flat"
     vals = [float(p.get(key, 0.0)) for p in points]
     early = float(np.mean(vals[:2]))
-    mid = float(np.mean(vals[len(vals) // 3: (2 * len(vals)) // 3 + 1]))
+    mid = float(np.mean(vals[len(vals) // 3 : (2 * len(vals)) // 3 + 1]))
     late = float(np.mean(vals[-2:]))
 
-    # Check U-shaped and Inverted-U first
-    if mid < early - 0.18 and mid < late - 0.18:
+    if mid < early - 0.08 and mid < late - 0.08:
         return "U-Shaped"
-    if mid > early + 0.18 and mid > late + 0.18:
+    if mid > early + 0.08 and mid > late + 0.08:
         return "Inverted-U"
-
     slope = late - early
-    if slope >= 0.45:
+    if slope >= 0.15:
         return "Rising"
-    if slope <= -0.45:
+    if slope <= -0.15:
         return "Falling"
     return "Flat"
+
+
+def _smooth_series(vals: list[float]) -> list[float]:
+    return [round(float(np.mean(vals[max(0, i - 1) : min(len(vals), i + 2)])), 3) for i in range(len(vals))]
+
+
+def _robust_slope(vals: list[float]) -> float:
+    if len(vals) < 2:
+        return 0.0
+    k = min(2, len(vals))
+    return round(float(np.mean(vals[-k:]) - np.mean(vals[:k])), 3)
+
+
+def _compute_level_points(scaling_df: pd.DataFrame, eb_prior: float) -> list[dict[str, Any]]:
+    if "champ_level" not in scaling_df.columns:
+        return []
+    ldf = scaling_df[scaling_df["champ_level"].notna()].copy()
+    if ldf.empty or ldf["champ_level"].nunique() < 3:
+        return []
+    ldf["lvl"] = ldf["champ_level"].astype(int).clip(1, 18)
+    g = ldf.groupby("lvl", as_index=False).agg(games=("delta_wp_per_min", "count"), val_mean=("delta_wp_per_min", "mean")).sort_values("lvl")
+    g = g[g["games"] >= 15]
+    if g.empty:
+        return []
+    vals = ((g["games"] / (g["games"] + eb_prior)) * g["val_mean"] * 100.0).tolist()
+    smoothed = _smooth_series(vals)
+    return [
+        {"level": int(r["lvl"]), "power_per_min": smoothed[i], "games": int(r["games"])}
+        for i, (_, r) in enumerate(g.iterrows())
+    ]
 
 
 def compute_scaling_curve(
@@ -83,17 +165,19 @@ def compute_scaling_curve(
     durations_df: pd.DataFrame | None = None,
     eb_prior: float = 80.0,
 ) -> dict[str, Any]:
-    """Compute smoothed minute-by-minute ΔWP/min power curve and optional raw WR-by-length."""
+    """Compute smoothed minute-by-minute and level-by-level ΔWP/min power curve."""
     if scaling_df.empty:
-        return {"archetype": "Flat", "slope": 0.0, "points": []}
+        return {"archetype": "Flat", "slope": 0.0, "points": [], "level_points": []}
 
-    metric_col = "delta_wp_per_min" if "delta_wp_per_min" in scaling_df.columns else "causal_power_residual"
-    g = (
-        scaling_df.groupby("minute", as_index=False)
-        .agg(games=(metric_col, "count"), val_mean=(metric_col, "mean"))
-        .sort_values("minute")
-    )
-    g["val_shrunk"] = (g["games"] / (g["games"] + eb_prior)) * g["val_mean"]
+    valid = scaling_df[scaling_df["delta_wp_per_min"] != 0.0]
+    src = valid if not valid.empty else scaling_df
+    has_level = "champ_level" in src.columns
+    agg_spec: dict[str, tuple[str, str]] = {"games": ("delta_wp_per_min", "count"), "val_mean": ("delta_wp_per_min", "mean")}
+    if has_level:
+        agg_spec["avg_level"] = ("champ_level", "mean")
+    g = src.groupby("minute", as_index=False).agg(**agg_spec).sort_values("minute")
+    vals = ((g["games"] / (g["games"] + eb_prior)) * g["val_mean"] * 100.0).tolist()
+    smoothed = _smooth_series(vals)
 
     raw_by_min: dict[int, float] = {}
     if durations_df is not None and not durations_df.empty:
@@ -104,51 +188,47 @@ def compute_scaling_curve(
             if r["games"] >= 10:
                 raw_by_min[int(r["minute_bucket"])] = round((float(r["wins"]) / float(r["games"]) - 0.5) * 100.0, 2)
 
-    vals = (g["val_shrunk"].values * 100.0).tolist()  # % WR / min
-    mins = g["minute"].astype(int).tolist()
-    games = g["games"].astype(int).tolist()
-
     points: list[dict[str, Any]] = []
-    for i, m in enumerate(mins):
-        window = vals[max(0, i - 1): min(len(vals), i + 2)]
-        smooth = float(np.mean(window))
-        points.append({
+    for i, (_, r) in enumerate(g.iterrows()):
+        m = int(r["minute"])
+        pt: dict[str, Any] = {
             "minute": m,
-            "power_per_min": round(smooth, 3),
-            "causal_lift": round(smooth, 3),  # backward-compatible alias
-            "raw_length_delta": raw_by_min.get(m, round(smooth * 2.0, 2)),
-            "games": games[i],
-        })
+            "power_per_min": smoothed[i],
+            "causal_lift": smoothed[i],
+            "raw_length_delta": raw_by_min.get(m),
+            "games": int(r["games"]),
+        }
+        if has_level and pd.notna(r["avg_level"]):
+            pt["avg_level"] = round(float(r["avg_level"]), 1)
+        points.append(pt)
 
-    archetype = classify_curve_shape(points, key="power_per_min")
-    slope = round(points[-1]["power_per_min"] - points[0]["power_per_min"], 3) if len(points) >= 2 else 0.0
     return {
-        "archetype": archetype,
-        "slope": slope,
+        "archetype": classify_curve_shape(points, key="power_per_min"),
+        "slope": _robust_slope(smoothed),
         "points": points,
+        "level_points": _compute_level_points(src, eb_prior),
     }
 
 
-def compute_all_scaling_archetypes(scaling_df: pd.DataFrame) -> dict[int, dict[str, Any]]:
-    """Fast vectorized summary returning shape, slope, and sparkline array per champion_id."""
+def compute_all_scaling_archetypes(scaling_df: pd.DataFrame, eb_prior: float = 80.0) -> dict[int, dict[str, Any]]:
+    """Consistent smoothed shape, robust slope, and sparkline array per champion_id."""
     if scaling_df.empty:
         return {}
-    metric_col = "delta_wp_per_min" if "delta_wp_per_min" in scaling_df.columns else "causal_power_residual"
-    g = (
-        scaling_df.groupby(["champion_id", "minute"], as_index=False)
-        .agg(games=(metric_col, "count"), val_mean=(metric_col, "mean"))
+    valid = scaling_df[scaling_df["delta_wp_per_min"] != 0.0]
+    src = valid if not valid.empty else scaling_df
+    g = src.groupby(["champion_id", "minute"], as_index=False).agg(
+        games=("delta_wp_per_min", "count"),
+        val_mean=("delta_wp_per_min", "mean"),
     )
-    g["val_shrunk"] = (g["games"] / (g["games"] + 80.0)) * g["val_mean"] * 100.0
+    g["val_shrunk"] = (g["games"] / (g["games"] + eb_prior)) * g["val_mean"] * 100.0
     out: dict[int, dict[str, Any]] = {}
     for cid, grp in g.groupby("champion_id"):
         grp_s = grp.sort_values("minute")
-        pts = [
-            {"minute": int(r["minute"]), "power_per_min": float(r["val_shrunk"])}
-            for _, r in grp_s.iterrows()
-        ]
+        smoothed = _smooth_series(grp_s["val_shrunk"].astype(float).tolist())
+        pts = [{"minute": int(m), "power_per_min": v} for m, v in zip(grp_s["minute"], smoothed, strict=False)]
         out[int(cid)] = {
             "archetype": classify_curve_shape(pts, key="power_per_min"),
-            "slope": round(pts[-1]["power_per_min"] - pts[0]["power_per_min"], 3) if len(pts) >= 2 else 0.0,
-            "sparkline": [round(p["power_per_min"], 3) for p in pts],
+            "slope": _robust_slope(smoothed),
+            "sparkline": smoothed,
         }
     return out

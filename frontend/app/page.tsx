@@ -5,7 +5,7 @@ import Link from "next/link";
 import { ArrowUpDown, Search } from "lucide-react";
 import { FilterBar } from "@/components/FilterBar";
 import { Sparkline } from "@/components/Sparkline";
-import { apiFetch, buildQuery, ChampionMetaRow } from "@/lib/api";
+import { apiFetch, AsyncState, buildQuery, ChampionMetaRow } from "@/lib/api";
 import { useFilters } from "@/lib/filters";
 import { formatRole, formatScalingLabel } from "@/lib/labels";
 
@@ -33,52 +33,53 @@ function shapeBadge(shape: string): string {
   }
 }
 
+type MetaPayload = { champions: ChampionMetaRow[]; total_matches_sampled: number };
+
 export default function MetaPage() {
   const { filters } = useFilters();
-  const [rows, setRows] = useState<ChampionMetaRow[]>([]);
-  const [totalMatches, setTotalMatches] = useState(0);
-  const [loading, setLoading] = useState(true);
+  const q = buildQuery({
+    start_date: filters.startDate,
+    end_date: filters.endDate,
+    tier: filters.tier,
+    region: filters.region,
+    role: filters.role,
+  });
+  const [req, setReq] = useState<{ key: string; state: AsyncState<MetaPayload> }>({
+    key: "",
+    state: { status: "loading" },
+  });
   const [search, setSearch] = useState("");
   const [sortKey, setSortKey] = useState<SortKey>("win_rate");
   const [sortDir, setSortDir] = useState<"asc" | "desc">("desc");
 
   useEffect(() => {
     let active = true;
-    setLoading(true);
-    const q = buildQuery({
-      start_date: filters.startDate,
-      end_date: filters.endDate,
-      tier: filters.tier,
-      region: filters.region,
-      role: filters.role,
-    });
-    apiFetch<{ champions: ChampionMetaRow[]; total_matches_sampled: number }>(`/api/v1/meta${q}`)
-      .then((res) => {
-        if (!active) return;
-        setRows(res.champions);
-        setTotalMatches(res.total_matches_sampled);
+    apiFetch<MetaPayload>(`/api/v1/meta${q}`)
+      .then((data) => {
+        if (active) setReq({ key: q, state: { status: "ready", data } });
       })
-      .catch(() => {})
-      .finally(() => {
-        if (active) setLoading(false);
+      .catch((err: unknown) => {
+        if (active) setReq({ key: q, state: { status: "error", error: err instanceof Error ? err.message : "Failed to load" } });
       });
     return () => {
       active = false;
     };
-  }, [filters]);
+  }, [q]);
+
+  const loading = req.key !== q || req.state.status === "loading";
+  const rows = useMemo(() => (req.state.status === "ready" ? req.state.data.champions : []), [req.state]);
+  const totalMatches = req.state.status === "ready" ? req.state.data.total_matches_sampled : 0;
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
     const list = q
-      ? rows.filter(
-          (r) =>
-            r.name.toLowerCase().includes(q) ||
-            r.role.toLowerCase().includes(q)
-        )
+      ? rows.filter((r) => r.name.toLowerCase().includes(q) || r.role.toLowerCase().includes(q))
       : rows;
-    return [...list].sort((a, b) =>
-      sortDir === "desc" ? b[sortKey] - a[sortKey] : a[sortKey] - b[sortKey]
-    );
+    return [...list].sort((a, b) => {
+      const av = a[sortKey] ?? (sortDir === "desc" ? -Infinity : Infinity);
+      const bv = b[sortKey] ?? (sortDir === "desc" ? -Infinity : Infinity);
+      return sortDir === "desc" ? bv - av : av - bv;
+    });
   }, [rows, search, sortKey, sortDir]);
 
   const toggleSort = (key: SortKey) => {
@@ -145,17 +146,17 @@ export default function MetaPage() {
                 {renderSortHeader("Win Rate", "win_rate")}
                 {renderSortHeader("Pick %", "pick_rate")}
                 {renderSortHeader(
-                  "Blindable",
+                  "Safe Blind Pick",
                   "blindability",
-                  "100 − 5-role probability of facing ≥1 counter (2%+ below odds-ratio expected WR)"
+                  "Chance you avoid facing a strong counter in any enemy role (0–100). Shows — until enough games are collected."
                 )}
                 <th
-                  title="Binomial noise-corrected matchup spread (lower = more consistent)"
+                  title="How much this champion's win rate swings across matchups (lower = more consistent)"
                   onClick={() => toggleSort("true_spread_pct")}
                   className="px-2.5 py-3.5 text-right text-[11px] font-medium uppercase tracking-wider text-zinc-500 cursor-pointer select-none hover:text-zinc-200 transition-colors whitespace-nowrap"
                 >
                   <span className="inline-flex items-center justify-end gap-1">
-                    True <span className="normal-case">σ</span>
+                    Matchup Swing
                     <ArrowUpDown
                       className={`w-3 h-3 transition-colors ${
                         sortKey === "true_spread_pct" ? "text-emerald-400" : "text-zinc-700"
@@ -164,14 +165,14 @@ export default function MetaPage() {
                   </span>
                 </th>
                 <th className="px-3 py-3.5 text-left text-[11px] font-medium uppercase tracking-wider text-zinc-500 whitespace-nowrap">
-                  Scaling Curve
+                  Power Over Time
                 </th>
                 {renderSortHeader(
-                  "Draft Flex",
+                  "Team Fit",
                   "centrality",
-                  "Eigenvector Centrality (0–100): measures how well this champion fits across diverse high-synergy team comps"
+                  "How many strong team comps this champion fits into (0–100)."
                 )}
-                {renderSortHeader("Mastery Δ", "mastery_delta")}
+                {renderSortHeader("Mastery Gain", "mastery_delta")}
                 {renderSortHeader("Games", "games")}
               </tr>
             </thead>
@@ -235,25 +236,29 @@ export default function MetaPage() {
                       {c.pick_rate.toFixed(1)}%
                     </td>
                     <td className="px-2.5 py-3 text-right">
-                      <div className="flex flex-col items-end gap-0.5">
-                        <span
-                          className={`font-mono tabular-nums font-semibold leading-none ${
-                            c.blindability >= 60
-                              ? "text-emerald-400"
-                              : c.blindability <= 30
-                              ? "text-rose-400"
-                              : "text-zinc-200"
-                          }`}
-                        >
-                          {c.blindability.toFixed(0)}
-                        </span>
-                        <span className="font-mono tabular-nums text-[10px] text-zinc-500 leading-none">
-                          {c.counter_risk_pct.toFixed(0)}% risk
-                        </span>
-                      </div>
+                      {c.blindability === null ? (
+                        <span className="font-mono text-zinc-600" title="Low sample">—</span>
+                      ) : (
+                        <div className="flex flex-col items-end gap-0.5">
+                          <span
+                            className={`font-mono tabular-nums font-semibold leading-none ${
+                              c.blindability >= 60
+                                ? "text-emerald-400"
+                                : c.blindability <= 30
+                                ? "text-amber-300"
+                                : "text-zinc-200"
+                            }`}
+                          >
+                            {c.blindability.toFixed(0)}
+                          </span>
+                          <span className="font-mono tabular-nums text-[10px] text-zinc-500 leading-none">
+                            {c.blindability <= 30 ? "Counterpick" : `${(c.counter_risk_pct ?? 0).toFixed(0)}% risk`}
+                          </span>
+                        </div>
+                      )}
                     </td>
                     <td className="px-2.5 py-3 text-right font-mono tabular-nums text-zinc-400">
-                      {c.true_spread_pct.toFixed(2)}%
+                      {c.true_spread_pct === null ? <span className="text-zinc-600">—</span> : `${c.true_spread_pct.toFixed(2)}%`}
                     </td>
                     <td className="px-3 py-3">
                       <div className="flex items-center gap-2.5">
@@ -271,14 +276,14 @@ export default function MetaPage() {
                       {c.centrality.toFixed(0)}
                     </td>
                     <td className="px-2.5 py-3 text-right font-mono tabular-nums">
-                      <span
-                        className={
-                          c.mastery_delta >= 3 ? "text-indigo-300 font-medium" : "text-zinc-400"
-                        }
-                      >
-                        {c.mastery_delta >= 0 ? "+" : ""}
-                        {c.mastery_delta.toFixed(1)}%
-                      </span>
+                      {c.mastery_delta === null ? (
+                        <span className="text-zinc-600">—</span>
+                      ) : (
+                        <span className={c.mastery_delta >= 3 ? "text-indigo-300 font-medium" : "text-zinc-400"}>
+                          {c.mastery_delta >= 0 ? "+" : ""}
+                          {c.mastery_delta.toFixed(1)}%
+                        </span>
+                      )}
                     </td>
                     <td className="px-3 py-3 text-right font-mono tabular-nums text-zinc-500 text-xs">
                       {c.games.toLocaleString()}

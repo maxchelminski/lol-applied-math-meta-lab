@@ -1,5 +1,6 @@
 from functools import lru_cache
 from pathlib import Path
+
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -20,8 +21,8 @@ class Settings(BaseSettings):
 
     riot_api_key: str = ""
 
-    auth_password: str = "leaguedata"
-    auth_secret: str = "dev-secret-change-in-production-league-meta-lab"
+    auth_password: str = "leaguedata"  # noqa: S105 - local dev fallback, overridden by Secret Manager in prod
+    auth_secret: str = "dev-secret-change-in-production-league-meta-lab"  # noqa: S105 - local dev fallback, overridden by Secret Manager in prod
     disable_auth: bool = False
     cookie_secure: bool = False
 

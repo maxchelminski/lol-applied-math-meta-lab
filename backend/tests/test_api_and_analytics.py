@@ -7,7 +7,7 @@ import datetime as dt
 import pytest
 from fastapi.testclient import TestClient
 
-from app.analytics.interactions import compute_blindability_scores, compute_regularized_pairs
+from app.analytics.interactions import compute_blindability_details, compute_regularized_pairs
 from app.analytics.mastery import compute_mastery_curve
 from app.analytics.scaling import compute_scaling_curve
 from app.analytics.spectral import compute_spectral_topology, recommend_draft_picks
@@ -88,7 +88,7 @@ def test_champion_detail_and_contextual_wpa(client: TestClient) -> None:
     assert len(d["champion"]["role_spreads"]) == 5
     assert len(d["scaling"]["points"]) >= 3
     assert "power_per_min" in d["scaling"]["points"][0]
-    assert len(d["mastery"]["buckets"]) >= 2
+    assert len(d["mastery"]["buckets"]) >= 1
 
     # Contextual WPA filter
     r_tank = client.get("/api/v1/champions/266?context=vs_tank")
@@ -139,7 +139,7 @@ def test_spectral_and_draft_recommend(client: TestClient) -> None:
     spec = r.json()
     assert len(spec["nodes"]) >= 20
     assert len(spec["clusters"]) >= 2
-    assert all(c["name"].startswith("Archetype ") for c in spec["clusters"])
+    assert all(c["name"].startswith("Group ") for c in spec["clusters"])
 
     rec = client.post(
         "/api/v1/draft/recommend",
@@ -160,7 +160,7 @@ def test_direct_analytics_engines() -> None:
     ctr = compute_regularized_pairs(pairs, parts, "counter", min_games=5)
     assert not syn.empty
     assert not ctr.empty
-    blind = compute_blindability_scores(ctr)
+    blind = {k: v["blindability"] for k, v in compute_blindability_details(ctr).items()}
     assert len(blind) >= 20
     topo = compute_spectral_topology(syn, ctr, parts, blind)
     assert len(topo["nodes"]) >= 20

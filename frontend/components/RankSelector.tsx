@@ -37,7 +37,11 @@ export function RankSelector({ value, onChange, className = "" }: RankSelectorPr
   const rootRef = useRef<HTMLDivElement>(null);
 
   const selected =
-    RANK_GRID.find((r) => r.value.toUpperCase() === value.toUpperCase()) ?? RANK_GRID[0];
+    RANK_GRID.find((r) => r.value.toUpperCase() === value.toUpperCase()) ?? {
+      value: "ALL",
+      shortLabel: "ALL RANKS",
+      triggerLabel: "All Ranks",
+    };
 
   useEffect(() => {
     if (!open) return;

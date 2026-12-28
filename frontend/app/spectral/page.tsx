@@ -15,7 +15,7 @@ import {
 import { ChampionPicker } from "@/components/ChampionPicker";
 import { FilterBar } from "@/components/FilterBar";
 import { SelectMenu } from "@/components/SelectMenu";
-import { apiFetch, buildQuery, DraftRecommendation, SpectralResponse } from "@/lib/api";
+import { apiFetch, AsyncState, buildQuery, DraftRecommendation, SpectralResponse } from "@/lib/api";
 import { useFilters } from "@/lib/filters";
 
 const CLUSTER_COLORS = [
@@ -174,34 +174,37 @@ function ScoreMeter({
 export default function SpectralPage() {
   const { filters } = useFilters();
   const [tab, setTab] = useState<"draft" | "topology" | "clusters">("draft");
-  const [data, setData] = useState<SpectralResponse | null>(null);
+  const q = buildQuery({
+    start_date: filters.startDate,
+    end_date: filters.endDate,
+    tier: filters.tier,
+    region: filters.region,
+  });
+  const [specReq, setSpecReq] = useState<{ key: string; state: AsyncState<SpectralResponse> }>({
+    key: "",
+    state: { status: "loading" },
+  });
   const [allies, setAllies] = useState<number[]>([]);
   const [enemies, setEnemies] = useState<number[]>([]);
   const [targetRole, setTargetRole] = useState("ALL");
   const [recs, setRecs] = useState<DraftRecommendation[]>([]);
-  const [loading, setLoading] = useState(true);
 
   useEffect(() => {
     let active = true;
-    setLoading(true);
-    const q = buildQuery({
-      start_date: filters.startDate,
-      end_date: filters.endDate,
-      tier: filters.tier,
-      region: filters.region,
-    });
     apiFetch<SpectralResponse>(`/api/v1/spectral${q}`)
-      .then((res) => {
-        if (active) setData(res);
+      .then((data) => {
+        if (active) setSpecReq({ key: q, state: { status: "ready", data } });
       })
-      .catch(() => {})
-      .finally(() => {
-        if (active) setLoading(false);
+      .catch((err: unknown) => {
+        if (active) setSpecReq({ key: q, state: { status: "error", error: err instanceof Error ? err.message : "Failed to load" } });
       });
     return () => {
       active = false;
     };
-  }, [filters.startDate, filters.endDate, filters.tier, filters.region]);
+  }, [q]);
+
+  const loading = specReq.key !== q || specReq.state.status === "loading";
+  const data = specReq.state.status === "ready" ? specReq.state.data : null;
 
   useEffect(() => {
     if (!data) return;
@@ -262,18 +265,18 @@ export default function SpectralPage() {
         <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
           <div>
             <h1 className="text-2xl font-semibold tracking-tight text-white">
-              Spectral &amp; Draft Explorer
+              Draft Builder &amp; Team Comps
             </h1>
             <p className="text-[13px] text-zinc-400 mt-1">
-              k-NN synergy Laplacian embedding, eigenvector centrality, and odds-ratio draft recommender
+              See which champions work well together and get transparent pick suggestions for your draft
             </p>
           </div>
 
           <div className="inline-flex rounded-xl bg-[#0e1118] border border-white/[0.07] p-1 text-xs">
             {[
-              { id: "draft", label: "Draft Recommender" },
-              { id: "topology", label: "Topology & Centrality" },
-              { id: "clusters", label: "Archetype Clusters" },
+              { id: "draft", label: "Draft Picks" },
+              { id: "topology", label: "Synergy Map" },
+              { id: "clusters", label: "Comp Groups" },
             ].map((t) => (
               <button
                 key={t.id}
@@ -303,7 +306,7 @@ export default function SpectralPage() {
                   5v5 Draft Board
                 </h2>
                 <p className="text-xs text-zinc-500 mt-0.5">
-                  Ranks candidates by synergy Δ, counter Δ, spectral cluster cohesion, and 5-role blindability.
+                  Ranks picks by expected win-rate gain: ally synergy + enemy matchups + champion base win rate + blind safety.
                 </p>
               </div>
               <SelectMenu
@@ -495,9 +498,10 @@ export default function SpectralPage() {
                     </div>
 
                     <div className="space-y-2 pt-3 border-t border-white/[0.05]">
-                      <ScoreMeter label="Syn" value={r.synergy_score} accent="#34d399" />
-                      <ScoreMeter label="Ctr" value={r.counter_score} accent="#fb7185" />
-                      <ScoreMeter label="Spec" value={r.spectral_fit} accent="#818cf8" />
+                      <ScoreMeter label="Synergy" value={r.synergy_score} accent="#34d399" />
+                      <ScoreMeter label="Matchup" value={r.counter_score} accent="#fb7185" />
+                      <ScoreMeter label="Base WR" value={r.base_wr_delta} accent="#818cf8" />
+                      <ScoreMeter label="Blind" value={r.blind_bonus} accent="#fbbf24" />
                     </div>
                   </Link>
                 ))}
@@ -508,10 +512,10 @@ export default function SpectralPage() {
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
             <section className="surface-card p-6">
               <h2 className="text-[15px] font-semibold text-white">
-                Fiedler Embedding &amp; Archetypes
+                Synergy Map
               </h2>
               <p className="text-xs text-zinc-500 mt-0.5 mb-4">
-                Proximity reflects shared regularized synergy ecosystems.
+                Champions closer together tend to win more when picked on the same team.
               </p>
               <div className="h-[400px] w-full">
                 <ResponsiveContainer width="100%" height={400}>
@@ -520,7 +524,7 @@ export default function SpectralPage() {
                     <XAxis
                       type="number"
                       dataKey="fiedler"
-                      name="Fiedler (v1)"
+                      name="Comp Style Axis 1"
                       domain={["dataMin - 0.06", "dataMax + 0.06"]}
                       stroke="#71717a"
                       fontSize={11}
@@ -529,7 +533,7 @@ export default function SpectralPage() {
                     <YAxis
                       type="number"
                       dataKey="dim3"
-                      name="Dim 3 (v2)"
+                      name="Comp Style Axis 2"
                       domain={["dataMin - 0.06", "dataMax + 0.06"]}
                       stroke="#71717a"
                       fontSize={11}
@@ -555,10 +559,10 @@ export default function SpectralPage() {
 
             <section className="surface-card p-6">
               <h2 className="text-[15px] font-semibold text-white">
-                Draft Flexibility vs Popularity
+                Team Fit vs Popularity
               </h2>
               <p className="text-xs text-zinc-500 mt-0.5 mb-4">
-                Eigenvector centrality (0–100) vs games played — keystone picks keep drafts open
+                Higher score (0–100) means a champion works well alongside many different teammates.
               </p>
               <div className="h-[400px] w-full">
                 <ResponsiveContainer width="100%" height={400}>
@@ -607,7 +611,7 @@ export default function SpectralPage() {
         ) : (
           <div className="space-y-4">
             <p className="text-[13px] text-zinc-400">
-              K-Means groups computed live from the selected date range&apos;s k-NN synergy Laplacian.
+              Groups of champions that naturally pair well together in the selected date range.
             </p>
             <section className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-5">
               {data.clusters.map((cl) => (

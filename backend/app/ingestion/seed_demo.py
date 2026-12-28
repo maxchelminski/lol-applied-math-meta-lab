@@ -148,21 +148,139 @@ def _curve_velocity(shape: str, minute: int) -> float:
     return 0.0005 * np.sin(t)
 
 
+def _team_logit(
+    team: list[tuple[Any, ...]],
+    opp: list[tuple[Any, ...]],
+    duration_min: float,
+    rng: np.random.Generator,
+    syn_bonus: dict[tuple[int, int], float],
+    ctr_bonus: dict[tuple[int, int], float],
+) -> tuple[float, list[int]]:
+    logit = 0.0
+    games_list: list[int] = []
+    for i, c in enumerate(team):
+        cid, _, _, arch, base_wr, shape, blind_r, m_gain, _ = c
+        gp = int(np.clip(np.exp(rng.normal(2.8, 1.35)), 1, 450))
+        games_list.append(gp)
+        logit += base_wr + _curve_velocity(shape, int(round(duration_min))) * 18.0 + m_gain * np.log1p(gp) * 0.35
+        logit += ctr_bonus.get((cid, opp[i][0]), 0.0)
+        logit += sum(ctr_bonus.get((cid, opp[j][0]), 0.0) * 0.35 for j in range(5) if j != i)
+        logit += sum(syn_bonus.get((cid, team[j][0]), 0.0) + (0.025 if arch == team[j][3] else 0.0) for j in range(i + 1, 5))
+        logit += float(rng.normal(0.0, blind_r * 0.04))
+    return logit, games_list
+
+
+def _team_tags(team: list[tuple[Any, ...]]) -> tuple[bool, bool, bool]:
+    tank_cnt = sum(1 for c in team if c[8] in ("tank", "tank_sup", "bruiser"))
+    ap_cnt = sum(1 for c in team if c[8] in ("mage", "ap_carry", "enchanter"))
+    heal_cnt = sum(1 for c in team if c[0] in (266, 36, 16, 2, 117))
+    return (tank_cnt >= 3, ap_cnt >= 2, heal_cnt >= 1)
+
+
+def _accum_pair(
+    pair_accum: dict[tuple[Any, ...], list[float]],
+    key: tuple[Any, ...],
+    win_flag: int,
+    avg_rank_num: float,
+) -> None:
+    acc = pair_accum.get(key)
+    if acc is None:
+        pair_accum[key] = [1.0, float(win_flag), avg_rank_num]
+    else:
+        acc[0] += 1.0
+        acc[1] += float(win_flag)
+        acc[2] += avg_rank_num
+
+
+def _accum_match_pairs(
+    pair_accum: dict[tuple[Any, ...], list[float]],
+    team100: list[tuple[Any, ...]],
+    team200: list[tuple[Any, ...]],
+    meta: tuple[dt.date, str, str, float],
+    win100: bool,
+) -> None:
+    match_date, region, avg_tier, avg_rank_num = meta
+    for team, w_flag in ((team100, int(win100)), (team200, int(not win100))):
+        for i in range(5):
+            for j in range(i + 1, 5):
+                ca, cb = team[i], team[j]
+                _accum_pair(pair_accum, (match_date, region, avg_tier, ca[0], ca[2], cb[0], cb[2], "synergy"), w_flag, avg_rank_num)
+                _accum_pair(pair_accum, (match_date, region, avg_tier, cb[0], cb[2], ca[0], ca[2], "synergy"), w_flag, avg_rank_num)
+    w1 = int(win100)
+    for a in team100:
+        for b in team200:
+            _accum_pair(pair_accum, (match_date, region, avg_tier, a[0], a[2], b[0], b[2], "counter"), w1, avg_rank_num)
+            _accum_pair(pair_accum, (match_date, region, avg_tier, b[0], b[2], a[0], a[2], "counter"), 1 - w1, avg_rank_num)
+
+
+def _append_player_events(
+    ctx_data: tuple[str, dt.date, str, str, float, float, float, int, bool, bool, bool, bool],
+    champ: tuple[Any, ...],
+    gp: int,
+    rng: np.random.Generator,
+    item_rows: list[tuple[Any, ...]],
+    scaling_rows: list[tuple[Any, ...]],
+) -> None:
+    match_id, match_date, region, avg_tier, avg_rank_num, duration_min, base_gdiff_end, team_id, is_win, enemy_armor, enemy_ap, enemy_heal = ctx_data
+    cid, _, role, _, _, shape, _, _, pool_type = champ
+    sign = 1.0 if team_id == 100 else -1.0
+    item_pool = ITEM_POOLS[pool_type]
+    max_completed = int(np.clip(round((duration_min - 8) / 6.2), 2, 5))
+    start_item = int(rng.choice(item_pool["starting"]))
+    boots_item = int(rng.choice(item_pool["boots"]))
+    comp_choices: list[int] = [int(x) for x in rng.choice(item_pool["items"], size=min(max_completed, len(item_pool["items"])), replace=False)]
+    slot_items: list[tuple[int, int, float]] = [(0, start_item, 0.2), (1, boots_item, float(rng.uniform(7.5, 13.5)))]
+    for s_i, iid in enumerate(comp_choices):
+        slot_items.append((2 + s_i, iid, float(np.clip(11.5 + s_i * 5.8 + rng.normal(0, 1.4), 9.0, duration_min - 0.5))))
+
+    for slot_idx, iid, ts_min in slot_items:
+        frac = float(np.clip(ts_min / max(duration_min, 1.0), 0.05, 0.98))
+        bias_shift = 950.0 if iid in WIN_MORE_ITEMS else (-450.0 if iid in DEFENSIVE_ITEMS else 0.0)
+        gdiff = sign * base_gdiff_end * (frac**1.15) + bias_shift + float(rng.normal(0, 950))
+        xdiff = gdiff * 0.58 + float(rng.normal(0, 420))
+        odiff = float(np.clip(gdiff / 2200.0 + float(rng.normal(0, 0.6)), -5, 5))
+        ctx_edge = ((iid % 17) - 8) * 0.0020
+        ctx_edge += 0.024 if (iid in ANTI_TANK_ITEMS and enemy_armor) else 0.0
+        ctx_edge += 0.022 if (iid in ANTI_AP_ITEMS and enemy_ap) else 0.0
+        ctx_edge += 0.026 if (iid in ANTI_HEAL_ITEMS and enemy_heal) else 0.0
+        ctx_edge += 0.014 if (iid in WIN_MORE_ITEMS and gdiff >= 1000) else 0.0
+        ctx_edge += 0.018 if (iid in DEFENSIVE_ITEMS and gdiff <= -1000) else 0.0
+        state_ctx = "ahead" if gdiff >= 1000 else ("behind" if gdiff <= -1000 else "even")
+        wp_b = float(np.clip(_sigmoid(gdiff / 3400.0 + xdiff / 3800.0 + odiff * 0.25), 0.05, 0.95))
+        wp_a = float(np.clip(wp_b + ctx_edge + rng.normal(0, 0.01), 0.04, 0.96))
+        item_rows.append((
+            match_id, match_date, region, avg_tier, cid, role, iid, slot_idx,
+            round(ts_min, 2), state_ctx, enemy_armor, enemy_ap, enemy_heal,
+            round(gdiff, 1), round(xdiff, 1), round(odiff, 2), avg_rank_num,
+            round(wp_b, 4), round(wp_a, 4), round(wp_a - wp_b, 4), is_win,
+        ))
+
+    for minute in (10, 15, 20, 25, 30, 35, 40):
+        if minute > duration_min + 2:
+            continue
+        frac = float(np.clip(minute / max(duration_min, 1.0), 0.1, 1.0))
+        gdiff = sign * base_gdiff_end * frac + float(rng.normal(0, 1100))
+        xdiff = gdiff * 0.56 + float(rng.normal(0, 500))
+        wp_t = float(np.clip(_sigmoid(gdiff / 3500.0 + xdiff / 4000.0), 0.05, 0.95))
+        vel = _curve_velocity(shape, minute) + float(rng.normal(0, 0.004))
+        wp_next = float(np.clip(wp_t + vel, 0.04, 0.96))
+        res = (1.0 if is_win else 0.0) - wp_t + vel * 2.5
+        scaling_rows.append((
+            match_id, match_date, region, avg_tier, cid, role, minute,
+            round(gdiff, 1), round(xdiff, 1), avg_rank_num,
+            round(wp_t, 4), round(wp_next, 4), round(wp_next - wp_t, 4),
+            round(wp_t, 4), 1.0 if is_win else 0.0, round(res, 4),
+        ))
+
+
 def generate_demo_data(n_matches: int = 8000, days: int = 90, seed: int = 42) -> dict[str, pd.DataFrame]:
     rng = np.random.default_rng(seed)
     champ_by_role: dict[str, list[tuple[Any, ...]]] = {r: [] for r in ROLES}
     for c in CHAMP_ROSTER:
         champ_by_role[c[2]].append(c)
 
-    syn_bonus: dict[tuple[int, int], float] = {}
-    for a, b, v in ICONIC_SYNERGIES:
-        syn_bonus[(a, b)] = v
-        syn_bonus[(b, a)] = v
-
-    ctr_bonus: dict[tuple[int, int], float] = {}
-    for a, b, v in ICONIC_COUNTERS:
-        ctr_bonus[(a, b)] = v
-        ctr_bonus[(b, a)] = -v
+    syn_bonus = {pair: v for a, b, v in ICONIC_SYNERGIES for pair in ((a, b), (b, a))}
+    ctr_bonus = {pair: val for a, b, v in ICONIC_COUNTERS for pair, val in (((a, b), v), ((b, a), -v))}
 
     end_date = dt.date.today()
     dates = [end_date - dt.timedelta(days=int(d)) for d in rng.integers(0, days, size=n_matches)]
@@ -170,7 +288,10 @@ def generate_demo_data(n_matches: int = 8000, days: int = 90, seed: int = 42) ->
     tiers = rng.choice(TIERS, size=n_matches, p=TIER_WEIGHTS)
     durations = np.clip(rng.normal(1740, 310, size=n_matches), 960, 2700).astype(int)
 
-    matches_rows, part_rows, item_rows, scaling_rows = [], [], [], []
+    matches_rows: list[tuple[Any, ...]] = []
+    part_rows: list[tuple[Any, ...]] = []
+    item_rows: list[tuple[Any, ...]] = []
+    scaling_rows: list[tuple[Any, ...]] = []
     pair_accum: dict[tuple[Any, ...], list[float]] = {}
 
     for m_idx in range(n_matches):
@@ -184,157 +305,49 @@ def generate_demo_data(n_matches: int = 8000, days: int = 90, seed: int = 42) ->
         days_ago = (end_date - match_date).days
         patch = "14.24" if days_ago < 30 else ("14.23" if days_ago < 60 else "14.22")
 
-        team100, team200 = [], []
+        team100: list[tuple[Any, ...]] = []
+        team200: list[tuple[Any, ...]] = []
         for role in ROLES:
-            pool = champ_by_role[role]
-            ia, ib = rng.choice(len(pool), size=2, replace=False)
-            team100.append(pool[ia])
-            team200.append(pool[ib])
+            role_pool = champ_by_role[role]
+            ia, ib = rng.choice(len(role_pool), size=2, replace=False)
+            team100.append(role_pool[ia])
+            team200.append(role_pool[ib])
 
-        def _team_logit(team: list[tuple[Any, ...]], opp: list[tuple[Any, ...]]) -> tuple[float, list[int]]:
-            logit = 0.0
-            games_list = []
-            for i, c in enumerate(team):
-                cid, _, _, arch, base_wr, shape, blind_r, m_gain, _ = c
-                logit += base_wr
-                # Curve effect at game end
-                logit += _curve_velocity(shape, int(round(duration_min))) * 18.0
-                gp = int(np.clip(np.exp(rng.normal(2.8, 1.35)), 1, 450))
-                games_list.append(gp)
-                logit += m_gain * np.log1p(gp) * 0.35
-                # Direct lane counter + cross-role interactions
-                logit += ctr_bonus.get((cid, opp[i][0]), 0.0)
-                for j in range(5):
-                    if j != i:
-                        logit += ctr_bonus.get((cid, opp[j][0]), 0.0) * 0.35
-                for j in range(i + 1, 5):
-                    logit += syn_bonus.get((cid, team[j][0]), 0.0)
-                    if arch == team[j][3]:
-                        logit += 0.025
-                logit += rng.normal(0.0, blind_r * 0.04)
-            return logit, games_list
-
-        l100, g100 = _team_logit(team100, team200)
-        l200, g200 = _team_logit(team200, team100)
+        l100, g100 = _team_logit(team100, team200, duration_min, rng, syn_bonus, ctr_bonus)
+        l200, g200 = _team_logit(team200, team100, duration_min, rng, syn_bonus, ctr_bonus)
         win100 = bool(rng.random() < float(_sigmoid(l100 - l200)))
         matches_rows.append((match_id, match_date, patch, region, avg_tier, avg_rank_num, duration_sec, 100 if win100 else 200))
 
-        def _tags(team: list[tuple[Any, ...]]) -> tuple[bool, bool, bool]:
-            tank_cnt = sum(1 for c in team if c[8] in ("tank", "tank_sup", "bruiser"))
-            ap_cnt = sum(1 for c in team if c[8] in ("mage", "ap_carry", "enchanter"))
-            heal_cnt = sum(1 for c in team if c[0] in (266, 36, 16, 2, 117))
-            return (tank_cnt >= 3, ap_cnt >= 2, heal_cnt >= 1)
+        t100_tags = _team_tags(team100)
+        t200_tags = _team_tags(team200)
+        _accum_match_pairs(pair_accum, team100, team200, (match_date, region, avg_tier, avg_rank_num), win100)
 
-        t100_armor, t100_ap, t100_heal = _tags(team100)
-        t200_armor, t200_ap, t200_heal = _tags(team200)
-
-        # Synergy pairs (all 10 ally pairs per team)
-        for team, w_flag in ((team100, 1 if win100 else 0), (team200, 0 if win100 else 1)):
-            for i in range(5):
-                for j in range(i + 1, 5):
-                    ca, cb = team[i], team[j]
-                    for k in (
-                        (match_date, region, avg_tier, ca[0], ca[2], cb[0], cb[2], "synergy"),
-                        (match_date, region, avg_tier, cb[0], cb[2], ca[0], ca[2], "synergy"),
-                    ):
-                        acc = pair_accum.get(k)
-                        if acc is None:
-                            pair_accum[k] = [1, w_flag, avg_rank_num]
-                        else:
-                            acc[0] += 1; acc[1] += w_flag; acc[2] += avg_rank_num
-
-        # ALL 5x5 opposing-role pairs for cross-role blindability (MachineLoLing 5-role risk!)
-        for a in team100:
-            for b in team200:
-                w1 = 1 if win100 else 0
-                ka = (match_date, region, avg_tier, a[0], a[2], b[0], b[2], "counter")
-                kb = (match_date, region, avg_tier, b[0], b[2], a[0], a[2], "counter")
-                for k, w in ((ka, w1), (kb, 1 - w1)):
-                    acc = pair_accum.get(k)
-                    if acc is None:
-                        pair_accum[k] = [1, w, avg_rank_num]
-                    else:
-                        acc[0] += 1; acc[1] += w; acc[2] += avg_rank_num
-
-        base_gdiff_end = (1.0 if win100 else -1.0) * abs(rng.normal(4200, 2600))
-        for team_id, team, g_list, is_win, enemy_armor, enemy_ap, enemy_heal in (
-            (100, team100, g100, win100, t200_armor, t200_ap, t200_heal),
-            (200, team200, g200, not win100, t100_armor, t100_ap, t100_heal),
+        base_gdiff_end = (1.0 if win100 else -1.0) * abs(float(rng.normal(4200, 2600)))
+        for team_id, team, g_list, is_win, enemy_tags in (
+            (100, team100, g100, win100, t200_tags),
+            (200, team200, g200, not win100, t100_tags),
         ):
-            sign = 1.0 if team_id == 100 else -1.0
-            for idx, c in enumerate(team):
-                cid, cname, role, _, _, shape, _, _, pool_type = c
+            e_armor, e_ap, e_heal = enemy_tags
+            for idx, champ in enumerate(team):
+                cid, cname, role, _, _, _, _, _, pool_type = champ
                 gp = g_list[idx]
-                mastery_pts = int(gp * rng.uniform(550, 950))
-                k = int(np.clip(rng.normal(6.5 if is_win else 3.8, 2.8), 0, 22))
-                d = int(np.clip(rng.normal(3.6 if is_win else 6.4, 2.4), 0, 18))
-                a = int(np.clip(rng.normal(8.8 if is_win else 5.2, 4.0), 0, 28))
-                gold = int(np.clip(duration_min * (410 if is_win else 340) + rng.normal(0, 900), 4000, 24000))
-                cs = int(np.clip(duration_min * (6.8 if role != "SUPPORT" else 1.2) + rng.normal(0, 22), 10, 420))
-                ks = int(rng.choice(KEYSTONE_POOLS[pool_type]))
-                sec_tree = int(rng.choice(SECONDARY_TREES))
                 part_rows.append((
                     match_id, match_date, region, avg_tier, team_id, f"puuid_{m_idx}_{team_id}_{idx}",
-                    cid, cname, role, is_win, k, d, a, gold, cs, ks, sec_tree, mastery_pts, gp,
-                    enemy_armor, enemy_ap, enemy_heal,
+                    cid, cname, role, is_win,
+                    int(np.clip(rng.normal(6.5 if is_win else 3.8, 2.8), 0, 22)),
+                    int(np.clip(rng.normal(3.6 if is_win else 6.4, 2.4), 0, 18)),
+                    int(np.clip(rng.normal(8.8 if is_win else 5.2, 4.0), 0, 28)),
+                    int(np.clip(duration_min * (410 if is_win else 340) + rng.normal(0, 900), 4000, 24000)),
+                    int(np.clip(duration_min * (6.8 if role != "SUPPORT" else 1.2) + rng.normal(0, 22), 10, 420)),
+                    int(rng.choice(KEYSTONE_POOLS[pool_type])),
+                    int(rng.choice(SECONDARY_TREES)),
+                    int(gp * rng.uniform(550, 950)),
+                    gp, e_armor, e_ap, e_heal,
                 ))
-
-                pool = ITEM_POOLS[pool_type]
-                max_completed = int(np.clip(round((duration_min - 8) / 6.2), 2, 5))
-                start_item = int(rng.choice(pool["starting"]))
-                boots_item = int(rng.choice(pool["boots"]))
-                comp_choices = list(rng.choice(pool["items"], size=min(max_completed, len(pool["items"])), replace=False))
-                slot_items = [(0, start_item, 0.2), (1, boots_item, float(rng.uniform(7.5, 13.5)))]
-                for s_i, iid in enumerate(comp_choices):
-                    ts = float(np.clip(11.5 + s_i * 5.8 + rng.normal(0, 1.4), 9.0, duration_min - 0.5))
-                    slot_items.append((2 + s_i, int(iid), ts))
-
-                for slot_idx, iid, ts_min in slot_items:
-                    frac = np.clip(ts_min / max(duration_min, 1.0), 0.05, 0.98)
-                    # Model Jalovaara Initial WP W selection bias (win-more items bought when ahead)
-                    bias_shift = 950.0 if iid in WIN_MORE_ITEMS else (-450.0 if iid in DEFENSIVE_ITEMS else 0.0)
-                    gdiff = sign * base_gdiff_end * (frac ** 1.15) + bias_shift + float(rng.normal(0, 950))
-                    xdiff = gdiff * 0.58 + float(rng.normal(0, 420))
-                    odiff = np.clip(gdiff / 2200.0 + float(rng.normal(0, 0.6)), -5, 5)
-                    ctx_edge = 0.0
-                    if iid in ANTI_TANK_ITEMS and enemy_armor:
-                        ctx_edge += 0.024
-                    if iid in ANTI_AP_ITEMS and enemy_ap:
-                        ctx_edge += 0.022
-                    if iid in ANTI_HEAL_ITEMS and enemy_heal:
-                        ctx_edge += 0.026
-                    if iid in WIN_MORE_ITEMS and gdiff >= 1000:
-                        ctx_edge += 0.014
-                    if iid in DEFENSIVE_ITEMS and gdiff <= -1000:
-                        ctx_edge += 0.018
-                    ctx_edge += ((iid % 17) - 8) * 0.0020
-                    ctx = "ahead" if gdiff >= 1000 else ("behind" if gdiff <= -1000 else "even")
-                    wp_b = float(np.clip(_sigmoid(gdiff / 3400.0 + xdiff / 3800.0 + odiff * 0.25), 0.05, 0.95))
-                    wp_a = float(np.clip(wp_b + ctx_edge + rng.normal(0, 0.01), 0.04, 0.96))
-                    item_rows.append((
-                        match_id, match_date, region, avg_tier, cid, role, iid, slot_idx,
-                        round(ts_min, 2), ctx, enemy_armor, enemy_ap, enemy_heal,
-                        round(gdiff, 1), round(xdiff, 1), round(odiff, 2), avg_rank_num,
-                        round(wp_b, 4), round(wp_a, 4), round(wp_a - wp_b, 4), is_win,
-                    ))
-
-                # Scaling minute samples with MachineLoLing 2026 ΔWP/min velocity
-                for minute in (10, 15, 20, 25, 30, 35, 40):
-                    if minute > duration_min + 2:
-                        continue
-                    frac = np.clip(minute / max(duration_min, 1.0), 0.1, 1.0)
-                    gdiff = sign * base_gdiff_end * frac + float(rng.normal(0, 1100))
-                    xdiff = gdiff * 0.56 + float(rng.normal(0, 500))
-                    wp_t = float(np.clip(_sigmoid(gdiff / 3500.0 + xdiff / 4000.0), 0.05, 0.95))
-                    vel = _curve_velocity(shape, minute) + float(rng.normal(0, 0.004))
-                    wp_next = float(np.clip(wp_t + vel, 0.04, 0.96))
-                    res = (1.0 if is_win else 0.0) - wp_t + vel * 2.5
-                    scaling_rows.append((
-                        match_id, match_date, region, avg_tier, cid, role, minute,
-                        round(gdiff, 1), round(xdiff, 1), avg_rank_num,
-                        round(wp_t, 4), round(wp_next, 4), round(wp_next - wp_t, 4),
-                        round(wp_t, 4), 1.0 if is_win else 0.0, round(res, 4),
-                    ))
+                _append_player_events(
+                    (match_id, match_date, region, avg_tier, avg_rank_num, duration_min, base_gdiff_end, team_id, is_win, e_armor, e_ap, e_heal),
+                    champ, gp, rng, item_rows, scaling_rows,
+                )
 
     df_matches = pd.DataFrame(matches_rows, columns=[
         "match_id", "match_date", "patch", "region", "avg_tier", "avg_rank_num", "duration_sec", "winning_team",

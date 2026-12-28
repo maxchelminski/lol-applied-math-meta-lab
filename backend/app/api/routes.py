@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Annotated, Any, cast
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel
@@ -19,7 +19,7 @@ from app.analytics.wpa import aggregate_item_slots, aggregate_item_slots_conditi
 from app.api.auth import require_auth
 from app.cache import meta_cache, pair_bundle_cache, spectral_cache
 from app.ddragon import ddragon
-from app.storage.repository import QueryFilters, TIER_ORDER, get_repository
+from app.storage.repository import TIER_ORDER, QueryFilters, get_repository
 
 router = APIRouter(prefix="/api/v1", tags=["analytics"], dependencies=[Depends(require_auth)])
 
@@ -56,6 +56,19 @@ def _cache_key(
     )
 
 
+def _query_filters_dep(
+    start_date: str | None = Query(None),
+    end_date: str | None = Query(None),
+    tier: str | None = Query("ALL"),
+    region: str | None = Query("ALL"),
+    role: str | None = Query("ALL"),
+) -> QueryFilters:
+    return _filters(start_date, end_date, tier, region, role)
+
+
+FilterDep = Annotated[QueryFilters, Depends(_query_filters_dep)]
+
+
 def _get_pair_bundle(
     repo: Any,
     start_date: str | None,
@@ -66,7 +79,7 @@ def _get_pair_bundle(
     key = _cache_key(start_date, end_date, tier, region, "ALL")
     cached = pair_bundle_cache.get(key)
     if cached is not None:
-        return cached
+        return cast(dict[str, Any], cached)
     f_all = _filters(start_date, end_date, tier, region, "ALL")
     parts_all = repo.fetch_participants(f_all)
     pair_all = repo.fetch_pair_stats(f_all)
@@ -122,7 +135,7 @@ def filters_metadata() -> dict[str, Any]:
             {"id": "all", "label": "All"},
             {"id": "ahead", "label": "Ahead"},
             {"id": "behind", "label": "Behind"},
-            {"id": "vs_tank", "label": "Vs Tank"},
+            {"id": "vs_tank", "label": "Vs Heavy AD"},
             {"id": "vs_ap", "label": "Vs AP"},
             {"id": "vs_healing", "label": "Vs Healing"},
         ],
@@ -140,7 +153,7 @@ def meta_overview(
     mkey = _cache_key(start_date, end_date, tier, region, role)
     cached_meta = meta_cache.get(mkey)
     if cached_meta is not None:
-        return cached_meta
+        return cast(dict[str, Any], cached_meta)
 
     repo = get_repository()
     f = _filters(start_date, end_date, tier, region, role)
@@ -149,10 +162,11 @@ def meta_overview(
     if parts_all_roles.empty:
         return {"champions": [], "total_matches_sampled": 0}
 
-    if f.role == "ALL":
+    role_filter = f.role or "ALL"
+    if role_filter == "ALL":
         parts_df = parts_all_roles
     else:
-        parts_df = parts_all_roles[parts_all_roles["role"].str.upper() == f.role.upper()]
+        parts_df = parts_all_roles[parts_all_roles["role"].str.upper() == role_filter.upper()]
     if parts_df.empty:
         return {"champions": [], "total_matches_sampled": 0}
 
@@ -193,7 +207,7 @@ def meta_overview(
         wr = float(r["wins"]) / max(1, n_games) * 100.0
         pick_rate = (n_games / max(1.0, total_picks / 10.0)) * 100.0
         sc = scaling_map.get(cid, {"archetype": "Flat", "slope": 0.0, "sparkline": []})
-        bd = blind_details.get(cid, {"blindability": 50.0, "counter_risk_pct": 50.0, "true_spread_pct": 0.0})
+        bd = blind_details.get(cid, {"blindability": None, "counter_risk_pct": None, "true_spread_pct": None})
         node = node_map.get(cid, {})
         champs_out.append({
             "champion_id": cid,
@@ -212,7 +226,7 @@ def meta_overview(
             "scaling_archetype": sc["archetype"],
             "scaling_slope": sc["slope"],
             "scaling_sparkline": sc.get("sparkline", []),
-            "mastery_delta": mastery_map.get(cid, 0.0),
+            "mastery_delta": mastery_map.get(cid),
         })
 
     champs_out.sort(key=lambda x: x["win_rate"], reverse=True)
@@ -227,17 +241,12 @@ def meta_overview(
 @router.get("/champions/{champion_id}/items")
 def champion_items_conditioned(
     champion_id: int,
-    start_date: str | None = Query(None),
-    end_date: str | None = Query(None),
-    tier: str | None = Query("ALL"),
-    region: str | None = Query("ALL"),
-    role: str | None = Query("ALL"),
+    f: FilterDep,
     context: str = Query("all"),
     selected: str | None = Query(None),
     min_games: int = Query(15, ge=1, le=500),
 ) -> dict[str, Any]:
     repo = get_repository()
-    f = _filters(start_date, end_date, tier, region, role)
     parsed_selected = _parse_selected_items(selected)
     items_champ = repo.fetch_item_events(f, champion_id=champion_id, context=context)
     slots, conditioned_matches = aggregate_item_slots_conditioned(
@@ -258,25 +267,21 @@ def champion_items_conditioned(
 @router.get("/champions/{champion_id}")
 def champion_detail(
     champion_id: int,
-    start_date: str | None = Query(None),
-    end_date: str | None = Query(None),
-    tier: str | None = Query("ALL"),
-    region: str | None = Query("ALL"),
-    role: str | None = Query("ALL"),
+    f: FilterDep,
     context: str = Query("all"),
     min_games: int = Query(15, ge=1, le=500),
 ) -> dict[str, Any]:
     repo = get_repository()
-    f = _filters(start_date, end_date, tier, region, role)
 
-    bundle = _get_pair_bundle(repo, start_date, end_date, tier, region)
+    bundle = _get_pair_bundle(repo, f.start_date, f.end_date, f.tier, f.region)
     parts_all = bundle["parts_all"]
     if parts_all.empty:
         raise HTTPException(status_code=404, detail="No data found for champion with current filters")
 
     parts_champ = parts_all[parts_all["champion_id"] == champion_id]
-    if f.role != "ALL":
-        parts_champ = parts_champ[parts_champ["role"].str.upper() == f.role.upper()]
+    role_filter = f.role or "ALL"
+    if role_filter != "ALL":
+        parts_champ = parts_champ[parts_champ["role"].str.upper() == role_filter.upper()]
     if parts_champ.empty:
         raise HTTPException(status_code=404, detail="No data found for champion with current filters")
 
@@ -287,10 +292,10 @@ def champion_detail(
     synergy_df = bundle["synergy_df"]
     counters_all = bundle["counters_all"]
     blind_details = bundle["blind_details"]
-    bd = blind_details.get(champion_id, {"blindability": 50.0, "counter_risk_pct": 50.0, "true_spread_pct": 0.0, "role_spreads": {}})
+    bd = blind_details.get(champion_id, {"blindability": None, "counter_risk_pct": None, "true_spread_pct": None, "role_spreads": {}})
 
     topo = bundle["topo"]
-    node = next((n for n in topo.get("nodes", []) if n["champion_id"] == champion_id), {})
+    node: dict[str, Any] = next((n for n in topo.get("nodes", []) if n["champion_id"] == champion_id), {})
 
     best_synergies, _ = format_champion_pairs(synergy_df, champion_id, limit=8)
     best_vs, worst_vs = format_champion_pairs(counters_all, champion_id, limit=8, same_role_only=True)
@@ -359,12 +364,13 @@ def matchup_detail(
     row = counters_df[(counters_df["champ_a"] == champ_a) & (counters_df["champ_b"] == champ_b)]
 
     if not row.empty:
-        total_games = int(row["games"].sum())
+        games_s = row["games"].astype(float)
+        total_games = int(games_s.sum())
         total_wins = int(row["wins"].sum())
         raw_wr = total_wins / max(1, total_games)
-        exp_wr = float(row["expected_wr"].mean())
+        exp_wr = float((row["expected_wr"].astype(float) * games_s).sum() / max(1.0, float(games_s.sum())))
         raw_delta = raw_wr - exp_wr
-        shrunk_delta = float(row["shrunk_delta"].mean())
+        shrunk_delta = float((row["shrunk_delta"].astype(float) * games_s).sum() / max(1.0, float(games_s.sum())))
         summary = {
             "games": total_games,
             "win_rate": round(raw_wr * 100.0, 2),
@@ -416,10 +422,10 @@ def spectral_explorer(
     skey = _cache_key(start_date, end_date, tier, region, "ALL")
     cached_spec = spectral_cache.get(skey)
     if cached_spec is not None:
-        return cached_spec
+        return cast(dict[str, Any], cached_spec)
     repo = get_repository()
     bundle = _get_pair_bundle(repo, start_date, end_date, tier, region)
-    topo = bundle["topo"]
+    topo = cast(dict[str, Any], bundle["topo"])
     spectral_cache.set(skey, topo)
     return topo
 

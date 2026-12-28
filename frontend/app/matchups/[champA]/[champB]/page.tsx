@@ -17,7 +17,7 @@ import {
 import { ChampionPicker } from "@/components/ChampionPicker";
 import { FilterBar } from "@/components/FilterBar";
 import { ItemWPATable } from "@/components/ItemWPATable";
-import { apiFetch, buildQuery, ChampionMetaRow, ItemSlotRow, ScalingPoint } from "@/lib/api";
+import { apiFetch, AsyncState, buildQuery, ChampionMetaRow, ItemSlotRow, ScalingPoint } from "@/lib/api";
 import { useFilters } from "@/lib/filters";
 import { formatScalingLabel } from "@/lib/labels";
 
@@ -58,6 +58,169 @@ interface MatchupResponse {
   tier_breakdown: { tier: string; games: number; win_rate: number }[];
 }
 
+function SplashBackdrop({ keyA, keyB }: { keyA?: string; keyB?: string }) {
+  return (
+    <div className="pointer-events-none absolute inset-0 overflow-hidden rounded-[14px] grid grid-cols-2">
+      {[
+        { key: keyA, grad: "bg-gradient-to-r from-[#0e1118]/40 via-[#0e1118]/80 to-[#0e1118]" },
+        { key: keyB, grad: "bg-gradient-to-l from-[#0e1118]/40 via-[#0e1118]/80 to-[#0e1118]" },
+      ].map((s, idx) => (
+        <div key={idx} className="relative overflow-hidden">
+          {s.key && (
+            <img
+              src={`https://ddragon.leagueoflegends.com/cdn/img/champion/splash/${s.key}_0.jpg`}
+              alt=""
+              aria-hidden="true"
+              className="w-full h-full object-cover object-[50%_20%] opacity-25"
+            />
+          )}
+          <div className={`absolute inset-0 ${s.grad}`} />
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function MatchupSideControls({
+  side,
+  champ,
+  scalingArchetype,
+  role,
+  onRoleChange,
+  champions,
+  value,
+  excludeId,
+  onSelectChampion,
+}: {
+  side: "A" | "B";
+  champ?: { name: string; icon_url: string };
+  scalingArchetype?: string;
+  role: string;
+  onRoleChange: (nextRole: string) => void;
+  champions: { champion_id: number; name: string; icon_url: string; role: string }[];
+  value: number;
+  excludeId: number;
+  onSelectChampion: (id: number) => void;
+}) {
+  const isA = side === "A";
+  const ringCls = isA ? "ring-emerald-400/30" : "ring-rose-400/30";
+  const textCls = isA ? "text-emerald-300" : "text-rose-300";
+  const pillCls = isA
+    ? "bg-emerald-500/20 text-emerald-300 ring-1 ring-emerald-400/30"
+    : "bg-rose-500/20 text-rose-300 ring-1 ring-rose-400/30";
+  const icon = champ?.icon_url ? (
+    <img src={champ.icon_url} alt={champ.name} className={`w-16 h-16 rounded-2xl ring-1 ${ringCls} bg-[#141824] object-cover shrink-0`} />
+  ) : (
+    <div className="w-16 h-16 rounded-2xl ring-1 ring-white/10 bg-[#141824] shrink-0" />
+  );
+  return (
+    <div className={`flex flex-col items-center ${isA ? "lg:items-start" : "lg:items-end"} gap-3 w-full lg:w-[270px]`}>
+      <div className="flex items-center gap-3.5">
+        {isA && icon}
+        <div className={isA ? "" : "text-right"}>
+          <div className="text-xl font-semibold text-white">{champ?.name ?? `Champion ${side}`}</div>
+          <div className={`text-xs ${textCls} mt-0.5`}>{scalingArchetype ? formatScalingLabel(scalingArchetype) : "—"}</div>
+        </div>
+        {!isA && icon}
+      </div>
+      <div className="inline-flex w-full rounded-lg bg-[#07090e]/85 border border-white/[0.07] p-0.5">
+        {ROLE_PILLS.map((r) => (
+          <button
+            key={r.value}
+            type="button"
+            onClick={() => onRoleChange(r.value)}
+            className={`flex-1 py-1 rounded-md text-[10px] font-medium tracking-wide transition-all cursor-pointer ${
+              role === r.value ? pillCls : "text-zinc-500 hover:text-zinc-200"
+            }`}
+          >
+            {r.label}
+          </button>
+        ))}
+      </div>
+      <ChampionPicker
+        champions={champions}
+        value={value}
+        excludeIds={[excludeId]}
+        onSelect={onSelectChampion}
+        placeholder={`Select champion ${side}…`}
+        className="w-full"
+      />
+    </div>
+  );
+}
+
+function MatchupSummaryStrip({ data }: { data: MatchupResponse | null }) {
+  const wr = data?.summary.win_rate ?? 50;
+  const delta = data?.summary.shrunk_delta ?? 0;
+  const cards = [
+    { label: "Actual WR", value: data ? `${wr.toFixed(1)}%` : "—", cls: wr >= 50 ? "text-emerald-400" : "text-rose-400" },
+    { label: "Expected", value: data ? `${data.summary.expected_wr.toFixed(1)}%` : "—", cls: "text-zinc-200" },
+    { label: "Odds-Ratio Δ", value: data ? `${delta >= 0 ? "+" : ""}${delta.toFixed(2)}%` : "—", cls: delta >= 0 ? "text-emerald-400" : "text-rose-400" },
+    { label: "Games", value: data ? data.summary.games.toLocaleString() : "—", cls: "text-white" },
+  ];
+  return (
+    <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-center w-full lg:w-auto">
+      {cards.map((c) => (
+        <div key={c.label} className="rounded-xl bg-[#07090e]/80 backdrop-blur-sm border border-white/[0.07] px-4 py-3 min-w-[104px]">
+          <div className="text-[10px] uppercase tracking-wider text-zinc-500">{c.label}</div>
+          <div className={`text-xl font-mono tabular-nums font-semibold mt-1 ${c.cls}`}>{c.value}</div>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function useMatchupData(champA: number, champB: number, q: string) {
+  const key = `${champA}:${champB}:${q}`;
+  const [req, setReq] = useState<{ key: string; state: AsyncState<MatchupResponse> }>({
+    key: "",
+    state: { status: "loading" },
+  });
+  useEffect(() => {
+    let active = true;
+    apiFetch<MatchupResponse>(`/api/v1/matchups/${champA}/${champB}${q}`)
+      .then((data) => {
+        if (active) setReq({ key, state: { status: "ready", data } });
+      })
+      .catch((err: unknown) => {
+        if (active) setReq({ key, state: { status: "error", error: err instanceof Error ? err.message : "Failed" } });
+      });
+    return () => {
+      active = false;
+    };
+  }, [champA, champB, q, key]);
+  return {
+    data: req.state.status === "ready" ? req.state.data : null,
+    loading: req.key !== key || req.state.status === "loading",
+  };
+}
+
+function pickNextRolePair(roster: ChampionMetaRow[], nextRole: string, champA: number, champB: number): [number, number] | null {
+  const pool = roster.filter((c) => c.role === nextRole);
+  const first = pool[0];
+  if (!first) return null;
+  const nextA = pool.find((c) => c.champion_id === champA)?.champion_id ?? first.champion_id;
+  const nextB =
+    pool.find((c) => c.champion_id === champB && c.champion_id !== nextA)?.champion_id ??
+    pool.find((c) => c.champion_id !== nextA)?.champion_id ??
+    first.champion_id;
+  return [nextA, nextB];
+}
+
+function buildCombinedScaling(data: MatchupResponse | null) {
+  return (data?.scaling_a.points ?? []).map((pa, idx) => ({
+    minute: pa.minute,
+    a: pa.power_per_min ?? pa.causal_lift,
+    b: data?.scaling_b.points[idx]?.power_per_min ?? data?.scaling_b.points[idx]?.causal_lift ?? 0,
+  }));
+}
+
+function toPickerOptions(roster: ChampionMetaRow[], role: string) {
+  return roster
+    .filter((c) => !role || c.role === role)
+    .map((c) => ({ champion_id: c.champion_id, name: c.name, icon_url: c.icon_url, role: c.role }));
+}
+
 export default function MatchupPage() {
   const params = useParams<{ champA: string; champB: string }>();
   const router = useRouter();
@@ -65,129 +228,48 @@ export default function MatchupPage() {
   const champB = Number(params.champB);
   const { filters } = useFilters();
   const [roster, setRoster] = useState<ChampionMetaRow[]>([]);
-  const [roleA, setRoleA] = useState<string>("");
-  const [roleB, setRoleB] = useState<string>("");
-  const [data, setData] = useState<MatchupResponse | null>(null);
-  const [loading, setLoading] = useState(true);
+  const [roleOverrideA, setRoleOverrideA] = useState("");
+  const [roleOverrideB, setRoleOverrideB] = useState("");
+
+  const q = buildQuery({
+    start_date: filters.startDate,
+    end_date: filters.endDate,
+    tier: filters.tier,
+    region: filters.region,
+  });
 
   useEffect(() => {
-    const q = buildQuery({
-      start_date: filters.startDate,
-      end_date: filters.endDate,
-      tier: filters.tier,
-      region: filters.region,
-    });
     apiFetch<{ champions: ChampionMetaRow[] }>(`/api/v1/meta${q}`)
       .then((res) => setRoster(res.champions))
       .catch(() => {});
-  }, [filters.startDate, filters.endDate, filters.tier, filters.region]);
+  }, [q]);
 
-  useEffect(() => {
-    let active = true;
-    setLoading(true);
-    const q = buildQuery({
-      start_date: filters.startDate,
-      end_date: filters.endDate,
-      tier: filters.tier,
-      region: filters.region,
-    });
-    apiFetch<MatchupResponse>(`/api/v1/matchups/${champA}/${champB}${q}`)
-      .then((res) => {
-        if (active) setData(res);
-      })
-      .catch(() => {})
-      .finally(() => {
-        if (active) setLoading(false);
-      });
-    return () => {
-      active = false;
-    };
-  }, [champA, champB, filters.startDate, filters.endDate, filters.tier, filters.region]);
+  const { data, loading } = useMatchupData(champA, champB, q);
+  const roleA = roleOverrideA || roster.find((c) => c.champion_id === champA)?.role || "";
+  const roleB = roleOverrideB || roster.find((c) => c.champion_id === champB)?.role || "";
 
-  useEffect(() => {
-    if (roster.length === 0) return;
-    const foundA = roster.find((c) => c.champion_id === champA);
-    const foundB = roster.find((c) => c.champion_id === champB);
-    if (foundA && !roleA) setRoleA(foundA.role);
-    if (foundB && !roleB) setRoleB(foundB.role);
-  }, [roster, champA, champB, roleA, roleB]);
-
-  const pickerChampionsA = useMemo(
-    () =>
-      roster
-        .filter((c) => !roleA || c.role === roleA)
-        .map((c) => ({
-          champion_id: c.champion_id,
-          name: c.name,
-          icon_url: c.icon_url,
-          role: c.role,
-        })),
-    [roster, roleA]
-  );
-
-  const pickerChampionsB = useMemo(
-    () =>
-      roster
-        .filter((c) => !roleB || c.role === roleB)
-        .map((c) => ({
-          champion_id: c.champion_id,
-          name: c.name,
-          icon_url: c.icon_url,
-          role: c.role,
-        })),
-    [roster, roleB]
-  );
+  const pickerChampionsA = useMemo(() => toPickerOptions(roster, roleA), [roster, roleA]);
+  const pickerChampionsB = useMemo(() => toPickerOptions(roster, roleB), [roster, roleB]);
 
   const handleSelectRoleA = (nextRole: string) => {
-    setRoleA(nextRole);
-    setRoleB(nextRole);
-    const pool = roster.filter((c) => c.role === nextRole);
-    if (pool.length === 0) return;
-
-    const currentA = pool.find((c) => c.champion_id === champA);
-    const nextA = currentA ? currentA.champion_id : pool[0].champion_id;
-
-    const currentB = pool.find(
-      (c) => c.champion_id === champB && c.champion_id !== nextA
-    );
-    const fallbackB = pool.find((c) => c.champion_id !== nextA) ?? pool[0];
-    const nextB = currentB ? currentB.champion_id : fallbackB.champion_id;
-
-    if (nextA !== champA || nextB !== champB) {
-      router.push(`/matchups/${nextA}/${nextB}`);
-    }
+    setRoleOverrideA(nextRole);
+    setRoleOverrideB(nextRole);
+    const pair = pickNextRolePair(roster, nextRole, champA, champB);
+    if (pair && (pair[0] !== champA || pair[1] !== champB)) router.push(`/matchups/${pair[0]}/${pair[1]}`);
   };
 
   const handleSelectRoleB = (nextRole: string) => {
-    setRoleB(nextRole);
+    setRoleOverrideB(nextRole);
     const pool = roster.filter((c) => c.role === nextRole);
-    if (pool.length === 0) return;
-
-    const currentB = pool.find((c) => c.champion_id === champB);
-    if (!currentB) {
-      const nextB = pool.find((c) => c.champion_id !== champA)?.champion_id ?? pool[0].champion_id;
-      if (nextB !== champB) {
-        router.push(`/matchups/${champA}/${nextB}`);
-      }
+    const first = pool[0];
+    if (!first) return;
+    if (!pool.some((c) => c.champion_id === champB)) {
+      const nextB = pool.find((c) => c.champion_id !== champA)?.champion_id ?? first.champion_id;
+      if (nextB !== champB) router.push(`/matchups/${champA}/${nextB}`);
     }
   };
 
-  const combinedScaling =
-    data?.scaling_a.points.map((pa, idx) => ({
-      minute: pa.minute,
-      a: pa.power_per_min ?? pa.causal_lift,
-      b:
-        data.scaling_b.points[idx]?.power_per_min ??
-        data.scaling_b.points[idx]?.causal_lift ??
-        0,
-    })) || [];
-
-  const splashA = data?.champ_a.key
-    ? `https://ddragon.leagueoflegends.com/cdn/img/champion/splash/${data.champ_a.key}_0.jpg`
-    : undefined;
-  const splashB = data?.champ_b.key
-    ? `https://ddragon.leagueoflegends.com/cdn/img/champion/splash/${data.champ_b.key}_0.jpg`
-    : undefined;
+  const combinedScaling = buildCombinedScaling(data);
 
   return (
     <div className="min-h-screen bg-[#07090e]">
@@ -206,175 +288,32 @@ export default function MatchupPage() {
 
         {/* Dual-Splash Dark Hero Banner (overflow-hidden isolated to background layer so ChampionPicker never clips) */}
         <section className="surface-card relative">
-          <div className="pointer-events-none absolute inset-0 overflow-hidden rounded-[14px] grid grid-cols-2">
-            <div className="relative overflow-hidden">
-              {splashA && (
-                <img
-                  src={splashA}
-                  alt=""
-                  aria-hidden="true"
-                  className="w-full h-full object-cover object-[50%_20%] opacity-25"
-                />
-              )}
-              <div className="absolute inset-0 bg-gradient-to-r from-[#0e1118]/40 via-[#0e1118]/80 to-[#0e1118]" />
-            </div>
-            <div className="relative overflow-hidden">
-              {splashB && (
-                <img
-                  src={splashB}
-                  alt=""
-                  aria-hidden="true"
-                  className="w-full h-full object-cover object-[50%_20%] opacity-25"
-                />
-              )}
-              <div className="absolute inset-0 bg-gradient-to-l from-[#0e1118]/40 via-[#0e1118]/80 to-[#0e1118]" />
-            </div>
-          </div>
+          <SplashBackdrop keyA={data?.champ_a.key} keyB={data?.champ_b.key} />
 
           <div className="relative p-6 sm:p-7 flex flex-col lg:flex-row items-center justify-between gap-6">
-            {/* Side A */}
-            <div className="flex flex-col items-center lg:items-start gap-3 w-full lg:w-[270px]">
-              <div className="flex items-center gap-3.5">
-                {data?.champ_a.icon_url ? (
-                  <img
-                    src={data.champ_a.icon_url}
-                    alt={data.champ_a.name}
-                    className="w-16 h-16 rounded-2xl ring-1 ring-emerald-400/30 bg-[#141824] object-cover shrink-0"
-                  />
-                ) : (
-                  <div className="w-16 h-16 rounded-2xl ring-1 ring-white/10 bg-[#141824] shrink-0" />
-                )}
-                <div>
-                  <div className="text-xl font-semibold text-white">
-                    {data?.champ_a.name ?? "Champion A"}
-                  </div>
-                  <div className="text-xs text-emerald-300 mt-0.5">
-                    {data ? formatScalingLabel(data.scaling_a.archetype) : "—"}
-                  </div>
-                </div>
-              </div>
-              <div className="inline-flex w-full rounded-lg bg-[#07090e]/85 border border-white/[0.07] p-0.5">
-                {ROLE_PILLS.map((r) => (
-                  <button
-                    key={r.value}
-                    type="button"
-                    onClick={() => handleSelectRoleA(r.value)}
-                    className={`flex-1 py-1 rounded-md text-[10px] font-medium tracking-wide transition-all cursor-pointer ${
-                      roleA === r.value
-                        ? "bg-emerald-500/20 text-emerald-300 ring-1 ring-emerald-400/30"
-                        : "text-zinc-500 hover:text-zinc-200"
-                    }`}
-                  >
-                    {r.label}
-                  </button>
-                ))}
-              </div>
-              <ChampionPicker
-                champions={pickerChampionsA}
-                value={champA}
-                excludeIds={[champB]}
-                onSelect={(id) => router.push(`/matchups/${id}/${champB}`)}
-                placeholder="Select champion A…"
-                className="w-full"
-              />
-            </div>
-
-            {/* Center Stats Strip */}
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-center w-full lg:w-auto">
-              <div className="rounded-xl bg-[#07090e]/80 backdrop-blur-sm border border-white/[0.07] px-4 py-3 min-w-[104px]">
-                <div className="text-[10px] uppercase tracking-wider text-zinc-500">
-                  Actual WR
-                </div>
-                <div
-                  className={`text-xl font-mono tabular-nums font-semibold mt-1 ${
-                    (data?.summary.win_rate ?? 50) >= 50
-                      ? "text-emerald-400"
-                      : "text-rose-400"
-                  }`}
-                >
-                  {data ? `${data.summary.win_rate.toFixed(1)}%` : "—"}
-                </div>
-              </div>
-              <div className="rounded-xl bg-[#07090e]/80 backdrop-blur-sm border border-white/[0.07] px-4 py-3 min-w-[104px]">
-                <div className="text-[10px] uppercase tracking-wider text-zinc-500">
-                  Expected
-                </div>
-                <div className="text-xl font-mono tabular-nums font-semibold text-zinc-200 mt-1">
-                  {data ? `${data.summary.expected_wr.toFixed(1)}%` : "—"}
-                </div>
-              </div>
-              <div className="rounded-xl bg-[#07090e]/80 backdrop-blur-sm border border-white/[0.07] px-4 py-3 min-w-[104px]">
-                <div className="text-[10px] uppercase tracking-wider text-zinc-500">
-                  Odds-Ratio Δ
-                </div>
-                <div
-                  className={`text-xl font-mono tabular-nums font-semibold mt-1 ${
-                    (data?.summary.shrunk_delta ?? 0) >= 0
-                      ? "text-emerald-400"
-                      : "text-rose-400"
-                  }`}
-                >
-                  {data
-                    ? `${data.summary.shrunk_delta >= 0 ? "+" : ""}${data.summary.shrunk_delta.toFixed(2)}%`
-                    : "—"}
-                </div>
-              </div>
-              <div className="rounded-xl bg-[#07090e]/80 backdrop-blur-sm border border-white/[0.07] px-4 py-3 min-w-[104px]">
-                <div className="text-[10px] uppercase tracking-wider text-zinc-500">
-                  Games
-                </div>
-                <div className="text-xl font-mono tabular-nums font-semibold text-white mt-1">
-                  {data ? data.summary.games.toLocaleString() : "—"}
-                </div>
-              </div>
-            </div>
-
-            {/* Side B */}
-            <div className="flex flex-col items-center lg:items-end gap-3 w-full lg:w-[270px]">
-              <div className="flex items-center gap-3.5">
-                <div className="text-right">
-                  <div className="text-xl font-semibold text-white">
-                    {data?.champ_b.name ?? "Champion B"}
-                  </div>
-                  <div className="text-xs text-rose-300 mt-0.5">
-                    {data ? formatScalingLabel(data.scaling_b.archetype) : "—"}
-                  </div>
-                </div>
-                {data?.champ_b.icon_url ? (
-                  <img
-                    src={data.champ_b.icon_url}
-                    alt={data.champ_b.name}
-                    className="w-16 h-16 rounded-2xl ring-1 ring-rose-400/30 bg-[#141824] object-cover shrink-0"
-                  />
-                ) : (
-                  <div className="w-16 h-16 rounded-2xl ring-1 ring-white/10 bg-[#141824] shrink-0" />
-                )}
-              </div>
-              <div className="inline-flex w-full rounded-lg bg-[#07090e]/85 border border-white/[0.07] p-0.5">
-                {ROLE_PILLS.map((r) => (
-                  <button
-                    key={r.value}
-                    type="button"
-                    onClick={() => handleSelectRoleB(r.value)}
-                    className={`flex-1 py-1 rounded-md text-[10px] font-medium tracking-wide transition-all cursor-pointer ${
-                      roleB === r.value
-                        ? "bg-rose-500/20 text-rose-300 ring-1 ring-rose-400/30"
-                        : "text-zinc-500 hover:text-zinc-200"
-                    }`}
-                  >
-                    {r.label}
-                  </button>
-                ))}
-              </div>
-              <ChampionPicker
-                champions={pickerChampionsB}
-                value={champB}
-                excludeIds={[champA]}
-                onSelect={(id) => router.push(`/matchups/${champA}/${id}`)}
-                placeholder="Select champion B…"
-                className="w-full"
-              />
-            </div>
+            <MatchupSideControls
+              side="A"
+              champ={data?.champ_a}
+              scalingArchetype={data?.scaling_a.archetype}
+              role={roleA}
+              onRoleChange={handleSelectRoleA}
+              champions={pickerChampionsA}
+              value={champA}
+              excludeId={champB}
+              onSelectChampion={(id) => router.push(`/matchups/${id}/${champB}`)}
+            />
+            <MatchupSummaryStrip data={data} />
+            <MatchupSideControls
+              side="B"
+              champ={data?.champ_b}
+              scalingArchetype={data?.scaling_b.archetype}
+              role={roleB}
+              onRoleChange={handleSelectRoleB}
+              champions={pickerChampionsB}
+              value={champB}
+              excludeId={champA}
+              onSelectChampion={(id) => router.push(`/matchups/${champA}/${id}`)}
+            />
           </div>
         </section>
 

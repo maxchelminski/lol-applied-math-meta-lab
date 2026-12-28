@@ -1,12 +1,12 @@
-"""Spectral Graph Theory draft topology & recommender.
+"""Spectral Graph Theory comp map & transparent Draft Recommender.
 
-Upgraded from E:/~Projects/league-spectral-topology/src/analysis.py:
-  - Uses Empirical Bayes regularized synergy matrix instead of unshrunk raw lift
-  - Builds symmetric k-NN graph (k=6) to suppress weak noise edges
-  - Computes Symmetric Normalized Laplacian: L_sym = I - D^-1/2 A D^-1/2
-  - Extracts Fiedler vector (v1), 3D spectral embedding (v1, v2, v3), K-Means archetypes,
-    Eigenvector Centrality (recursive synergy), and Generalist/Specialist spectral distance
-  - Adds a Draft Fit Recommender combining synergy, counter delta, spectral cohesion, and blindability
+Improvements:
+  - Games-weighted synergy aggregation (never unweighted across roles).
+  - Positive-only synergy graph (no +0.05 shift, no unobserved 0.0 edges).
+  - Connected-component guard (skips near-zero eigenvalues).
+  - Ng-Jordan-Weiss row L2 normalization before K-Means clustering.
+  - Deterministic eigenvector sign orientation (anchor highest-games champion > 0).
+  - Additive Draft Recommender in plain Expected Win Rate Lift (%) with flex-role support.
 """
 
 from __future__ import annotations
@@ -21,179 +21,164 @@ from sklearn.cluster import KMeans
 from app.ddragon import ddragon
 
 
-def _describe_cluster(cluster_idx: int) -> str:
-    """Clean short label for a K-Means spectral cluster."""
-    return f"Archetype {cluster_idx + 1}"
+def _weighted_pair_map(df: pd.DataFrame) -> dict[tuple[int, int], float]:
+    """Games-weighted mean shrunk_delta (%) per (champ_a, champ_b)."""
+    if df.empty:
+        return {}
+    tmp = df[["champ_a", "champ_b", "games", "shrunk_delta"]].copy()
+    tmp["_w"] = tmp["shrunk_delta"].astype(float) * tmp["games"].astype(float)
+    agg = tmp.groupby(["champ_a", "champ_b"], as_index=False).agg(games=("games", "sum"), w=("_w", "sum"))
+    return {
+        (int(r["champ_a"]), int(r["champ_b"])): float(r["w"]) / max(1.0, float(r["games"])) * 100.0
+        for _, r in agg.iterrows()
+    }
+
+
+def _participant_maps(
+    participants_df: pd.DataFrame,
+) -> tuple[dict[int, int], dict[int, float], dict[int, str], dict[int, set[str]]]:
+    if participants_df.empty:
+        return {}, {}, {}, {}
+    pg = participants_df.groupby("champion_id", as_index=False).agg(games=("win", "count"), wins=("win", "sum"))
+    games_map = {int(r["champion_id"]): int(r["games"]) for _, r in pg.iterrows()}
+    wr_map = {int(r["champion_id"]): round(float(r["wins"]) / max(1, int(r["games"])) * 100.0, 2) for _, r in pg.iterrows()}
+    rm = participants_df.groupby(["champion_id", "role"], as_index=False)["win"].count().rename(columns={"win": "rg"})
+    rm_sorted = rm.sort_values("rg", ascending=False)
+    role_map = {int(r["champion_id"]): str(r["role"]) for _, r in rm_sorted.drop_duplicates("champion_id").iterrows()}
+    flex_roles: dict[int, set[str]] = {}
+    for _, r in rm.iterrows():
+        cid, role, rg = int(r["champion_id"]), str(r["role"]).upper(), int(r["rg"])
+        total = max(1, games_map.get(cid, 1))
+        if rg >= 20 or (rg / total) >= 0.15:
+            flex_roles.setdefault(cid, set()).add(role)
+    return games_map, wr_map, role_map, flex_roles
+
+
+def _build_positive_knn_adjacency(raw_vals: np.ndarray, k_neighbors: int) -> np.ndarray:
+    """Keep ONLY positive regularized synergy weights for top-k neighbors."""
+    n = raw_vals.shape[0]
+    k = min(k_neighbors, n - 1)
+    adj_knn = np.zeros_like(raw_vals)
+    for i in range(n):
+        row = raw_vals[i]
+        for j in np.argsort(row)[-k:]:
+            if row[j] > 0.0:
+                adj_knn[i, j] = float(row[j])
+    return np.maximum(adj_knn, adj_knn.T)
+
+
+def _compute_embedding(
+    raw_vals: np.ndarray,
+    anchor_idx: int,
+    k_neighbors: int,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    n = raw_vals.shape[0]
+    adj_knn = _build_positive_knn_adjacency(raw_vals, k_neighbors)
+    deg = np.sum(adj_knn, axis=1)
+    with np.errstate(divide="ignore"):
+        d_inv_sqrt = np.where(deg > 0, np.power(deg, -0.5), 0.0)
+    d_inv = np.diag(d_inv_sqrt)
+    l_sym = np.eye(n) - d_inv @ adj_knn @ d_inv
+    evals, evecs = eigh(l_sym)
+
+    # Skip zero eigenvalues from disconnected components
+    non_zero = [i for i, lam in enumerate(evals) if lam > 1e-8]
+    idx1 = non_zero[0] if len(non_zero) >= 1 else min(1, n - 1)
+    idx2 = non_zero[1] if len(non_zero) >= 2 else idx1
+    x_axis = evecs[:, idx1].copy()
+    y_axis = evecs[:, idx2].copy() if idx2 != idx1 else np.zeros(n)
+
+    # Deterministic sign orientation anchored on highest-games champion
+    if x_axis[anchor_idx] < 0:
+        x_axis = -x_axis
+    if y_axis[anchor_idx] < 0:
+        y_axis = -y_axis
+
+    # Ng-Jordan-Weiss row L2 normalization before K-Means
+    emb_cols = non_zero[: min(5, len(non_zero))] or [min(1, n - 1)]
+    u_mat = evecs[:, emb_cols]
+    norms = np.linalg.norm(u_mat, axis=1, keepdims=True)
+    u_norm = np.where(norms > 1e-8, u_mat / np.maximum(norms, 1e-8), 0.0)
+    n_clusters = min(6, max(2, n // 6))
+    labels = KMeans(n_clusters=n_clusters, random_state=5, n_init=10).fit_predict(u_norm)
+
+    _, evecs_a = eigh(adj_knn)
+    c_raw = np.abs(evecs_a[:, -1])
+    centrality = (c_raw / c_raw.max()) * 100.0 if c_raw.max() > 0 else c_raw
+    return x_axis, y_axis, labels, centrality
 
 
 def compute_spectral_topology(
     synergy_df: pd.DataFrame,
     counters_df: pd.DataFrame,
     participants_df: pd.DataFrame,
-    blindability_map: dict[int, float] | None = None,
+    blindability_map: dict[int, float | None] | None = None,
     k_neighbors: int = 6,
 ) -> dict[str, Any]:
     if synergy_df.empty:
-        return {
-            "nodes": [],
-            "clusters": [],
-            "cluster_matrix": [],
-            "fiedler_extremes": {"negative": [], "positive": []},
-        }
+        return {"nodes": [], "clusters": []}
 
-    # Build symmetric adjacency matrix from regularized synergy deltas
-    # Collapse across role pairs if multiple role combinations exist for (champ_a, champ_b)
-    syn_agg = synergy_df.groupby(["champ_a", "champ_b"], as_index=False)["shrunk_delta"].mean()
-    piv = syn_agg.pivot(index="champ_a", columns="champ_b", values="shrunk_delta")
+    syn_w = synergy_df[["champ_a", "champ_b", "games", "shrunk_delta"]].copy()
+    syn_w["_w"] = syn_w["shrunk_delta"].astype(float) * syn_w["games"].astype(float)
+    syn_agg = syn_w.groupby(["champ_a", "champ_b"], as_index=False).agg(games=("games", "sum"), w=("_w", "sum"))
+    syn_agg["delta"] = syn_agg["w"] / syn_agg["games"].clip(lower=1.0)
+
+    piv = syn_agg.pivot(index="champ_a", columns="champ_b", values="delta")
     all_champs = sorted(set(piv.index.tolist()) | set(piv.columns.tolist()))
     if len(all_champs) < 4:
-        return {
-            "nodes": [],
-            "clusters": [],
-            "cluster_matrix": [],
-            "fiedler_extremes": {"negative": [], "positive": []},
-        }
+        return {"nodes": [], "clusters": []}
 
     adj_df = piv.reindex(index=all_champs, columns=all_champs).fillna(0.0)
-    adj_df = 0.5 * (adj_df + adj_df.T)
-    raw_vals = adj_df.to_numpy(copy=True)
+    raw_vals = (0.5 * (adj_df + adj_df.T)).to_numpy(copy=True)
     np.fill_diagonal(raw_vals, 0.0)
 
-    # Shift to non-negative weights for k-NN Laplacian construction
-    k = min(k_neighbors, len(all_champs) - 1)
-    adj_knn = np.zeros_like(raw_vals)
-    for i in range(len(all_champs)):
-        row = raw_vals[i]
-        top_idx = np.argsort(row)[-k:]
-        for j in top_idx:
-            if row[j] > -0.05:
-                adj_knn[i, j] = max(0.0005, row[j] + 0.05)
-    adj_knn = np.maximum(adj_knn, adj_knn.T)
+    games_map, wr_map, role_map, flex_roles = _participant_maps(participants_df)
+    anchor_idx = max(range(len(all_champs)), key=lambda i: games_map.get(int(all_champs[i]), 0))
+    x_axis, y_axis, labels, centrality_norm = _compute_embedding(raw_vals, anchor_idx, k_neighbors)
 
-    # Symmetric Normalized Laplacian: L_sym = I - D^-1/2 * A * D^-1/2
-    deg = np.sum(adj_knn, axis=1)
-    with np.errstate(divide="ignore"):
-        d_inv_sqrt = np.where(deg > 0, np.power(deg, -0.5), 0.0)
-    D_inv = np.diag(d_inv_sqrt)
-    L_sym = np.eye(len(all_champs)) - D_inv @ adj_knn @ D_inv
-
-    _, evecs = eigh(L_sym)
-    x_fiedler = evecs[:, 1]
-    y_dim3 = evecs[:, 2] if evecs.shape[1] > 2 else np.zeros(len(all_champs))
-    z_dim4 = evecs[:, 3] if evecs.shape[1] > 3 else np.zeros(len(all_champs))
-
-    # K-Means clustering on spectral embedding
-    n_clusters = min(6, max(2, len(all_champs) // 6))
-    emb_dim = min(5, evecs.shape[1] - 1)
-    X_spec = evecs[:, 1: emb_dim + 1]
-    kmeans = KMeans(n_clusters=n_clusters, random_state=5, n_init=10)
-    labels = kmeans.fit_predict(X_spec)
-
-    # Eigenvector centrality on non-negative synergy adjacency matrix
-    _, evecs_A = eigh(adj_knn)
-    centrality_raw = np.abs(evecs_A[:, -1])
-    if centrality_raw.max() > 0:
-        centrality_norm = (centrality_raw / centrality_raw.max()) * 100.0
-    else:
-        centrality_norm = centrality_raw
-
-    # Versatility distance from spectral origin
-    distances = np.sqrt(x_fiedler ** 2 + y_dim3 ** 2)
-
-    # Games / WR / Primary role per champion
-    games_map: dict[int, int] = {}
-    wr_map: dict[int, float] = {}
-    role_map: dict[int, str] = {}
-    if not participants_df.empty:
-        pg = participants_df.groupby("champion_id", as_index=False).agg(games=("win", "count"), wins=("win", "sum"))
-        for _, r in pg.iterrows():
-            cid = int(r["champion_id"])
-            games_map[cid] = int(r["games"])
-            wr_map[cid] = round(float(r["wins"]) / max(1, int(r["games"])) * 100.0, 2)
-        rm = (
-            participants_df.groupby(["champion_id", "role"], as_index=False)["win"]
-            .count()
-            .sort_values("win", ascending=False)
-            .drop_duplicates("champion_id")
-        )
-        for _, r in rm.iterrows():
-            role_map[int(r["champion_id"])] = str(r["role"])
-
-    # Assign clean short labels to clusters ordered along the Fiedler axis
-    cluster_fiedler: dict[int, list[float]] = {}
+    # Label clusters with plain anchor names (ordered along axis 1)
+    cluster_members: dict[int, list[tuple[int, float, int]]] = {}
     for idx, cid in enumerate(all_champs):
-        cl = int(labels[idx])
-        cluster_fiedler.setdefault(cl, []).append(float(x_fiedler[idx]))
-    ordered_cls = sorted(cluster_fiedler.keys(), key=lambda c: float(np.mean(cluster_fiedler[c])))
-    cluster_name_map = {
-        cl: _describe_cluster(rank_idx)
-        for rank_idx, cl in enumerate(ordered_cls)
-    }
+        cid_i = int(cid)
+        cluster_members.setdefault(int(labels[idx]), []).append((cid_i, float(x_axis[idx]), games_map.get(cid_i, 0)))
+    ordered_cls = sorted(cluster_members, key=lambda cl: float(np.mean([m[1] for m in cluster_members[cl]])))
+    cluster_name_map: dict[int, str] = {}
+    for rank_idx, cl in enumerate(ordered_cls):
+        top_names = [ddragon.get_champion(cid)["name"] for cid, _, _ in sorted(cluster_members[cl], key=lambda x: x[2], reverse=True)[:2]]
+        cluster_name_map[cl] = f"Group {rank_idx + 1} · {', '.join(top_names)}"
 
     nodes: list[dict[str, Any]] = []
-    cluster_of: dict[int, int] = {}
     for idx, cid in enumerate(all_champs):
         cid_i = int(cid)
         cl = int(labels[idx])
-        cluster_of[cid_i] = cl
         meta = ddragon.get_champion(cid_i)
         nodes.append({
             "champion_id": cid_i,
             "name": meta["name"],
             "icon_url": meta["icon_url"],
             "role": role_map.get(cid_i, "MID"),
+            "roles": sorted(flex_roles.get(cid_i, {role_map.get(cid_i, "MID")})),
             "games": games_map.get(cid_i, 0),
             "win_rate": wr_map.get(cid_i, 50.0),
             "cluster_id": cl,
             "cluster_name": cluster_name_map[cl],
-            "fiedler": round(float(x_fiedler[idx]), 4),
-            "dim3": round(float(y_dim3[idx]), 4),
-            "dim4": round(float(z_dim4[idx]), 4),
+            "fiedler": round(float(x_axis[idx]), 4),
+            "dim3": round(float(y_axis[idx]), 4),
             "centrality": round(float(centrality_norm[idx]), 1),
-            "versatility_distance": round(float(distances[idx]), 4),
-            "blindability": (blindability_map or {}).get(cid_i, 50.0),
+            "blindability": (blindability_map or {}).get(cid_i),
         })
 
-    # Cluster summary list (ordered along Fiedler axis)
-    clusters_out: list[dict[str, Any]] = []
-    for cl in ordered_cls:
-        members = [n for n in nodes if n["cluster_id"] == cl]
-        clusters_out.append({
+    clusters = [
+        {
             "cluster_id": cl,
             "name": cluster_name_map[cl],
-            "size": len(members),
-            "avg_wr": round(float(np.mean([m["win_rate"] for m in members])), 2) if members else 50.0,
-            "champions": [m["name"] for m in sorted(members, key=lambda x: x["centrality"], reverse=True)[:8]],
-        })
-
-    # Cluster vs Cluster win-rate matrix
-    cluster_matrix: list[dict[str, Any]] = []
-    if not counters_df.empty:
-        cdf = counters_df.copy()
-        cdf["cluster_a"] = cdf["champ_a"].map(cluster_of)
-        cdf["cluster_b"] = cdf["champ_b"].map(cluster_of)
-        cdf = cdf.dropna(subset=["cluster_a", "cluster_b"])
-        cdf = cdf[cdf["cluster_a"] != cdf["cluster_b"]]
-        cg = cdf.groupby(["cluster_a", "cluster_b"], as_index=False).agg(games=("games", "sum"), wins=("wins", "sum"))
-        for _, r in cg.iterrows():
-            ca, cb = int(r["cluster_a"]), int(r["cluster_b"])
-            cluster_matrix.append({
-                "cluster_a": ca,
-                "cluster_b": cb,
-                "win_rate": round(float(r["wins"]) / max(1, int(r["games"])) * 100.0, 1),
-                "games": int(r["games"]),
-            })
-
-    sorted_fiedler = sorted(nodes, key=lambda x: x["fiedler"])
-    return {
-        "nodes": nodes,
-        "clusters": clusters_out,
-        "cluster_matrix": cluster_matrix,
-        "fiedler_extremes": {
-            "negative": sorted_fiedler[:8],
-            "positive": list(reversed(sorted_fiedler[-8:])),
-        },
-    }
+            "size": len(cluster_members[cl]),
+            "avg_wr": round(float(np.mean([wr_map.get(cid, 50.0) for cid, _, _ in cluster_members[cl]])), 2),
+            "champions": [ddragon.get_champion(cid)["name"] for cid, _, _ in sorted(cluster_members[cl], key=lambda x: x[2], reverse=True)[:8]],
+        }
+        for cl in ordered_cls
+    ]
+    return {"nodes": nodes, "clusters": clusters}
 
 
 def recommend_draft_picks(
@@ -205,51 +190,37 @@ def recommend_draft_picks(
     counters_df: pd.DataFrame,
     top_n: int = 8,
 ) -> list[dict[str, Any]]:
-    """Rank candidate picks combining synergy, counter delta, spectral fit, and blindability."""
+    """Additive Draft Recommender expressed in transparent Expected Win Rate Lift (%)."""
     nodes = topology.get("nodes", [])
     if not nodes:
         return []
-
-    taken = set(allies) | set(enemies)
-    syn_map: dict[tuple[int, int], float] = {}
-    if not synergy_df.empty:
-        for _, r in synergy_df.iterrows():
-            syn_map[(int(r["champ_a"]), int(r["champ_b"]))] = float(r["shrunk_delta"]) * 100.0
-
-    ctr_map: dict[tuple[int, int], float] = {}
-    if not counters_df.empty:
-        for _, r in counters_df.iterrows():
-            ctr_map[(int(r["champ_a"]), int(r["champ_b"]))] = float(r["shrunk_delta"]) * 100.0
-
-    node_by_id = {n["champion_id"]: n for n in nodes}
-    ally_coords = [
-        (node_by_id[a]["fiedler"], node_by_id[a]["dim3"])
-        for a in allies
-        if a in node_by_id
-    ]
+    node_map = {int(n["champion_id"]): n for n in nodes}
+    banned = set(allies) | set(enemies)
+    syn_map = _weighted_pair_map(synergy_df)
+    ctr_map = _weighted_pair_map(counters_df)
+    role_filter = (target_role or "ALL").upper()
 
     recs: list[dict[str, Any]] = []
     for n in nodes:
-        cid = n["champion_id"]
-        if cid in taken:
+        cid = int(n["champion_id"])
+        if cid in banned:
             continue
-        if target_role and target_role.upper() != "ALL" and n["role"].upper() != target_role.upper():
+        if role_filter != "ALL" and role_filter not in n.get("roles", [n["role"]]):
             continue
 
         syn_score = float(np.mean([syn_map.get((cid, a), 0.0) for a in allies])) if allies else 0.0
-        ctr_score = float(np.mean([ctr_map.get((cid, e), 0.0) for e in enemies])) if enemies else 0.0
+        # Weight same-role enemy counter 2x relative to cross-role matchups
+        ctr_weights: list[tuple[float, float]] = []
+        for e in enemies:
+            enode = node_map.get(e)
+            w = 2.0 if (enode and enode["role"] == n["role"]) else 1.0
+            ctr_weights.append((ctr_map.get((cid, e), 0.0), w))
+        ctr_score = sum(v * w for v, w in ctr_weights) / sum(w for _, w in ctr_weights) if ctr_weights else 0.0
 
-        # Spectral cohesion bonus: closer to allies' centroid in Laplacian embedding
-        if ally_coords:
-            cx = float(np.mean([p[0] for p in ally_coords]))
-            cy = float(np.mean([p[1] for p in ally_coords]))
-            dist = float(np.sqrt((n["fiedler"] - cx) ** 2 + (n["dim3"] - cy) ** 2))
-            spectral_fit = float(np.clip(2.0 - dist * 4.5, -1.5, 2.0))
-        else:
-            spectral_fit = (n["centrality"] - 50.0) / 40.0
-
-        blind_bonus = (n["blindability"] - 50.0) / 35.0 if len(enemies) < 3 else 0.0
-        total_score = syn_score * 1.15 + ctr_score * 1.35 + spectral_fit * 0.6 + blind_bonus * 0.4
+        base_wr_delta = float(n["win_rate"]) - 50.0
+        blind_val = n.get("blindability")
+        blind_bonus = ((float(blind_val) - 50.0) / 50.0) if (len(enemies) < 3 and blind_val is not None) else 0.0
+        total_score = syn_score + ctr_score + base_wr_delta + blind_bonus
 
         recs.append({
             "champion_id": cid,
@@ -258,11 +229,12 @@ def recommend_draft_picks(
             "role": n["role"],
             "cluster_name": n["cluster_name"],
             "win_rate": n["win_rate"],
-            "blindability": n["blindability"],
+            "blindability": blind_val,
             "centrality": n["centrality"],
             "synergy_score": round(syn_score, 2),
             "counter_score": round(ctr_score, 2),
-            "spectral_fit": round(spectral_fit, 2),
+            "base_wr_delta": round(base_wr_delta, 2),
+            "blind_bonus": round(blind_bonus, 2),
             "total_score": round(total_score, 2),
         })
 

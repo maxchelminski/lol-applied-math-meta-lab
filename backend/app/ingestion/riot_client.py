@@ -94,7 +94,7 @@ class RiotAPIClient:
                 return resp.json()
             except httpx.HTTPError as exc:
                 if attempt == self.max_retries - 1:
-                    logger.error("Failed %s after %d attempts: %s", url, self.max_retries, exc)
+                    logger.warning("Failed %s after %d attempts: %s", url, self.max_retries, exc)
                     return None
                 await asyncio.sleep(2.0 ** attempt)
         return None
@@ -108,7 +108,7 @@ class RiotAPIClient:
     ) -> list[dict[str, Any]]:
         url = f"https://{platform}.api.riotgames.com/lol/league/v4/entries/RANKED_SOLO_5x5/{tier}/{division}"
         data = await self._get(platform, url, params={"page": page})
-        return data or []
+        return list(data) if isinstance(data, list) else []
 
     async def get_apex_league(self, platform: str, tier: str) -> list[dict[str, Any]]:
         endpoint = {
@@ -118,7 +118,8 @@ class RiotAPIClient:
         }[tier.upper()]
         url = f"https://{platform}.api.riotgames.com/lol/league/v4/{endpoint}/by-queue/RANKED_SOLO_5x5"
         data = await self._get(platform, url)
-        return (data or {}).get("entries", [])
+        entries = data.get("entries", []) if isinstance(data, dict) else []
+        return list(entries)
 
     async def get_match_ids(
         self,
@@ -138,12 +139,14 @@ class RiotAPIClient:
     async def get_match(self, platform: str, match_id: str) -> dict[str, Any] | None:
         routing = PLATFORM_TO_ROUTING[platform.lower()]
         url = f"https://{routing}.api.riotgames.com/lol/match/v5/matches/{match_id}"
-        return await self._get(routing, url)
+        data = await self._get(routing, url)
+        return data if isinstance(data, dict) else None
 
     async def get_timeline(self, platform: str, match_id: str) -> dict[str, Any] | None:
         routing = PLATFORM_TO_ROUTING[platform.lower()]
         url = f"https://{routing}.api.riotgames.com/lol/match/v5/matches/{match_id}/timeline"
-        return await self._get(routing, url)
+        data = await self._get(routing, url)
+        return data if isinstance(data, dict) else None
 
     async def get_champion_mastery_points(self, platform: str, puuid: str, champion_id: int) -> int:
         key = (puuid, champion_id)

@@ -14,37 +14,21 @@ import logging
 from app.analytics.scaling import train_and_score_scaling
 from app.analytics.wpa import train_and_score_item_wpa
 from app.config import get_settings
-from app.storage.repository import BigQueryRepository, DuckDBRepository, QueryFilters
+from app.storage.repository import QueryFilters, get_repository
 
 logger = logging.getLogger(__name__)
 
 
-def _replace_bq_table(repo: BigQueryRepository, table_name: str, df) -> None:
-    table_id = f"{repo.project_id}.{repo.dataset}.{table_name}"
-    job_config = repo.bigquery.LoadJobConfig(
-        write_disposition=repo.bigquery.WriteDisposition.WRITE_TRUNCATE
-    )
-    job = repo.client.load_table_from_dataframe(df, table_id, job_config=job_config)
-    job.result()
-
-
 def run_training_pipeline() -> None:
     settings = get_settings()
-    backend = settings.storage_backend.lower()
+    repo = get_repository(settings)
     empty_filters = QueryFilters()
 
-    if backend == "bigquery":
-        repo = BigQueryRepository(settings.gcp_project_id, settings.bq_dataset)
-        replace_fn = lambda name, df: _replace_bq_table(repo, name, df)
-    else:
-        repo = DuckDBRepository(str(settings.resolved_duckdb_path))
-        replace_fn = lambda name, df: repo.replace_table(name, df)
-
-    logger.info("Loading item_events_scored (%s)...", backend)
+    logger.info("Loading item_events_scored (%s)...", settings.storage_backend)
     items_df = repo.fetch_item_events(empty_filters)
     if not items_df.empty:
         scored_items = train_and_score_item_wpa(items_df)
-        replace_fn("item_events_scored", scored_items)
+        repo.replace_table("item_events_scored", scored_items)
         logger.info(
             "Scored %d item events (WPA mean=%.4f, std=%.4f)",
             len(scored_items),
@@ -54,11 +38,11 @@ def run_training_pipeline() -> None:
     else:
         logger.warning("item_events_scored is empty; skipping WPA training.")
 
-    logger.info("Loading scaling_minute_scored (%s)...", backend)
+    logger.info("Loading scaling_minute_scored (%s)...", settings.storage_backend)
     scaling_df = repo.fetch_scaling_minutes(empty_filters)
     if not scaling_df.empty:
         scored_scaling = train_and_score_scaling(scaling_df)
-        replace_fn("scaling_minute_scored", scored_scaling)
+        repo.replace_table("scaling_minute_scored", scored_scaling)
         logger.info(
             "Scored %d scaling rows (residual mean=%.4f, std=%.4f)",
             len(scored_scaling),
