@@ -1,0 +1,450 @@
+"""REST API routes for League Meta Lab."""
+
+from __future__ import annotations
+
+from typing import Any
+
+from fastapi import APIRouter, Depends, HTTPException, Query
+from pydantic import BaseModel
+
+from app.analytics.interactions import (
+    compute_blindability_details,
+    compute_regularized_pairs,
+    format_champion_pairs,
+)
+from app.analytics.mastery import compute_all_mastery_deltas, compute_mastery_curve
+from app.analytics.scaling import compute_all_scaling_archetypes, compute_scaling_curve
+from app.analytics.spectral import compute_spectral_topology, recommend_draft_picks
+from app.analytics.wpa import aggregate_item_slots, aggregate_item_slots_conditioned, aggregate_rune_wpa
+from app.api.auth import require_auth
+from app.cache import meta_cache, pair_bundle_cache, spectral_cache
+from app.ddragon import ddragon
+from app.storage.repository import QueryFilters, TIER_ORDER, get_repository
+
+router = APIRouter(prefix="/api/v1", tags=["analytics"], dependencies=[Depends(require_auth)])
+
+
+def _filters(
+    start_date: str | None = None,
+    end_date: str | None = None,
+    tier: str | None = "ALL",
+    region: str | None = "ALL",
+    role: str | None = "ALL",
+) -> QueryFilters:
+    return QueryFilters(
+        start_date=start_date or None,
+        end_date=end_date or None,
+        tier=tier or "ALL",
+        region=region or "ALL",
+        role=role or "ALL",
+    )
+
+
+def _cache_key(
+    start_date: str | None = None,
+    end_date: str | None = None,
+    tier: str | None = "ALL",
+    region: str | None = "ALL",
+    role: str | None = "ALL",
+) -> tuple[str, str, str, str, str]:
+    return (
+        start_date or "",
+        end_date or "",
+        (tier or "ALL").upper(),
+        (region or "ALL").lower(),
+        (role or "ALL").upper(),
+    )
+
+
+def _get_pair_bundle(
+    repo: Any,
+    start_date: str | None,
+    end_date: str | None,
+    tier: str | None,
+    region: str | None,
+) -> dict[str, Any]:
+    key = _cache_key(start_date, end_date, tier, region, "ALL")
+    cached = pair_bundle_cache.get(key)
+    if cached is not None:
+        return cached
+    f_all = _filters(start_date, end_date, tier, region, "ALL")
+    parts_all = repo.fetch_participants(f_all)
+    pair_all = repo.fetch_pair_stats(f_all)
+    synergy_df = compute_regularized_pairs(pair_all, parts_all, "synergy", min_games=5)
+    counters_all = compute_regularized_pairs(pair_all, parts_all, "counter", min_games=5, same_role_only=False)
+    blind_details = compute_blindability_details(counters_all)
+    blind_map = {k: v["blindability"] for k, v in blind_details.items()}
+    topo = compute_spectral_topology(synergy_df, counters_all, parts_all, blind_map)
+    bundle = {
+        "parts_all": parts_all,
+        "pair_all": pair_all,
+        "synergy_df": synergy_df,
+        "counters_all": counters_all,
+        "blind_details": blind_details,
+        "blind_map": blind_map,
+        "topo": topo,
+    }
+    pair_bundle_cache.set(key, bundle)
+    return bundle
+
+
+def _parse_selected_items(selected: str | None) -> dict[int, int]:
+    """Parse comma-separated 'slot:item_id' tokens into {slot: item_id}, ignoring malformed tokens."""
+    parsed: dict[int, int] = {}
+    if not selected:
+        return parsed
+    for token in selected.split(","):
+        token = token.strip()
+        if not token or ":" not in token:
+            continue
+        parts = token.split(":", 1)
+        try:
+            slot_idx = int(parts[0].strip())
+            item_id = int(parts[1].strip())
+        except ValueError:
+            continue
+        if slot_idx < 0 or slot_idx > 6 or item_id <= 0:
+            continue
+        parsed[slot_idx] = item_id
+    return parsed
+
+
+@router.get("/filters/metadata")
+def filters_metadata() -> dict[str, Any]:
+    repo = get_repository()
+    bounds = repo.get_date_bounds()
+    return {
+        **bounds,
+        "ddragon_version": ddragon.version,
+        "tiers": ["ALL", "GOLD+", "EMERALD+", "DIAMOND+", "MASTER+", *TIER_ORDER],
+        "roles": ["ALL", "TOP", "JUNGLE", "MID", "BOT", "SUPPORT"],
+        "contexts": [
+            {"id": "all", "label": "All"},
+            {"id": "ahead", "label": "Ahead"},
+            {"id": "behind", "label": "Behind"},
+            {"id": "vs_tank", "label": "Vs Tank"},
+            {"id": "vs_ap", "label": "Vs AP"},
+            {"id": "vs_healing", "label": "Vs Healing"},
+        ],
+    }
+
+
+@router.get("/meta")
+def meta_overview(
+    start_date: str | None = Query(None),
+    end_date: str | None = Query(None),
+    tier: str | None = Query("ALL"),
+    region: str | None = Query("ALL"),
+    role: str | None = Query("ALL"),
+) -> dict[str, Any]:
+    mkey = _cache_key(start_date, end_date, tier, region, role)
+    cached_meta = meta_cache.get(mkey)
+    if cached_meta is not None:
+        return cached_meta
+
+    repo = get_repository()
+    f = _filters(start_date, end_date, tier, region, role)
+    bundle = _get_pair_bundle(repo, start_date, end_date, tier, region)
+    parts_all_roles = bundle["parts_all"]
+    if parts_all_roles.empty:
+        return {"champions": [], "total_matches_sampled": 0}
+
+    if f.role == "ALL":
+        parts_df = parts_all_roles
+    else:
+        parts_df = parts_all_roles[parts_all_roles["role"].str.upper() == f.role.upper()]
+    if parts_df.empty:
+        return {"champions": [], "total_matches_sampled": 0}
+
+    scaling_df = repo.fetch_scaling_minutes(f)
+    blind_details = bundle["blind_details"]
+    topo = bundle["topo"]
+    node_map = {n["champion_id"]: n for n in topo.get("nodes", [])}
+
+    scaling_map = compute_all_scaling_archetypes(scaling_df)
+    mastery_map = compute_all_mastery_deltas(parts_df)
+
+    total_picks = float(len(parts_df))
+    approx_matches = int(parts_df["match_id"].nunique())
+
+    grouped = (
+        parts_df.groupby("champion_id", as_index=False)
+        .agg(
+            games=("win", "count"),
+            wins=("win", "sum"),
+            kills=("kills", "mean"),
+            deaths=("deaths", "mean"),
+            assists=("assists", "mean"),
+        )
+    )
+    role_counts = (
+        parts_df.groupby(["champion_id", "role"], as_index=False)["win"]
+        .count()
+        .sort_values("win", ascending=False)
+        .drop_duplicates("champion_id")
+    )
+    primary_role = {int(r["champion_id"]): str(r["role"]) for _, r in role_counts.iterrows()}
+
+    champs_out: list[dict[str, Any]] = []
+    for _, r in grouped.iterrows():
+        cid = int(r["champion_id"])
+        meta = ddragon.get_champion(cid)
+        n_games = int(r["games"])
+        wr = float(r["wins"]) / max(1, n_games) * 100.0
+        pick_rate = (n_games / max(1.0, total_picks / 10.0)) * 100.0
+        sc = scaling_map.get(cid, {"archetype": "Flat", "slope": 0.0, "sparkline": []})
+        bd = blind_details.get(cid, {"blindability": 50.0, "counter_risk_pct": 50.0, "true_spread_pct": 0.0})
+        node = node_map.get(cid, {})
+        champs_out.append({
+            "champion_id": cid,
+            "name": meta["name"],
+            "icon_url": meta["icon_url"],
+            "role": primary_role.get(cid, "MID"),
+            "games": n_games,
+            "win_rate": round(wr, 2),
+            "pick_rate": round(pick_rate, 2),
+            "kda": round((float(r["kills"]) + float(r["assists"])) / max(1.0, float(r["deaths"])), 2),
+            "blindability": bd["blindability"],
+            "counter_risk_pct": bd["counter_risk_pct"],
+            "true_spread_pct": bd["true_spread_pct"],
+            "centrality": node.get("centrality", 50.0),
+            "cluster_name": node.get("cluster_name", "Generalist"),
+            "scaling_archetype": sc["archetype"],
+            "scaling_slope": sc["slope"],
+            "scaling_sparkline": sc.get("sparkline", []),
+            "mastery_delta": mastery_map.get(cid, 0.0),
+        })
+
+    champs_out.sort(key=lambda x: x["win_rate"], reverse=True)
+    result = {
+        "champions": champs_out,
+        "total_matches_sampled": approx_matches,
+    }
+    meta_cache.set(mkey, result)
+    return result
+
+
+@router.get("/champions/{champion_id}/items")
+def champion_items_conditioned(
+    champion_id: int,
+    start_date: str | None = Query(None),
+    end_date: str | None = Query(None),
+    tier: str | None = Query("ALL"),
+    region: str | None = Query("ALL"),
+    role: str | None = Query("ALL"),
+    context: str = Query("all"),
+    selected: str | None = Query(None),
+    min_games: int = Query(15, ge=1, le=500),
+) -> dict[str, Any]:
+    repo = get_repository()
+    f = _filters(start_date, end_date, tier, region, role)
+    parsed_selected = _parse_selected_items(selected)
+    items_champ = repo.fetch_item_events(f, champion_id=champion_id, context=context)
+    slots, conditioned_matches = aggregate_item_slots_conditioned(
+        items_champ,
+        selected=parsed_selected or None,
+        min_games=min_games,
+        min_pick_share=0.025,
+    )
+    return {
+        "champion_id": champion_id,
+        "context": context,
+        "selected": parsed_selected,
+        "conditioned_matches": conditioned_matches,
+        "item_slots": slots,
+    }
+
+
+@router.get("/champions/{champion_id}")
+def champion_detail(
+    champion_id: int,
+    start_date: str | None = Query(None),
+    end_date: str | None = Query(None),
+    tier: str | None = Query("ALL"),
+    region: str | None = Query("ALL"),
+    role: str | None = Query("ALL"),
+    context: str = Query("all"),
+    min_games: int = Query(15, ge=1, le=500),
+) -> dict[str, Any]:
+    repo = get_repository()
+    f = _filters(start_date, end_date, tier, region, role)
+
+    bundle = _get_pair_bundle(repo, start_date, end_date, tier, region)
+    parts_all = bundle["parts_all"]
+    if parts_all.empty:
+        raise HTTPException(status_code=404, detail="No data found for champion with current filters")
+
+    parts_champ = parts_all[parts_all["champion_id"] == champion_id]
+    if f.role != "ALL":
+        parts_champ = parts_champ[parts_champ["role"].str.upper() == f.role.upper()]
+    if parts_champ.empty:
+        raise HTTPException(status_code=404, detail="No data found for champion with current filters")
+
+    items_champ = repo.fetch_item_events(f, champion_id=champion_id, context=context)
+    scaling_champ = repo.fetch_scaling_minutes(f, champion_id=champion_id)
+    durations_champ = repo.fetch_match_durations(f, champion_id=champion_id)
+
+    synergy_df = bundle["synergy_df"]
+    counters_all = bundle["counters_all"]
+    blind_details = bundle["blind_details"]
+    bd = blind_details.get(champion_id, {"blindability": 50.0, "counter_risk_pct": 50.0, "true_spread_pct": 0.0, "role_spreads": {}})
+
+    topo = bundle["topo"]
+    node = next((n for n in topo.get("nodes", []) if n["champion_id"] == champion_id), {})
+
+    best_synergies, _ = format_champion_pairs(synergy_df, champion_id, limit=8)
+    best_vs, worst_vs = format_champion_pairs(counters_all, champion_id, limit=8, same_role_only=True)
+
+    item_slots = aggregate_item_slots(items_champ, min_games=min_games, min_pick_share=0.025)
+    runes = aggregate_rune_wpa(parts_champ, min_games=max(5, min_games // 2))
+    scaling = compute_scaling_curve(scaling_champ, durations_df=durations_champ)
+    mastery = compute_mastery_curve(parts_champ)
+
+    meta = ddragon.get_champion(champion_id)
+    n_games = int(len(parts_champ))
+    wr = round(float(parts_champ["win"].astype(float).mean()) * 100.0, 2)
+    pick_rate = round(n_games / max(1.0, len(parts_all) / 10.0) * 100.0, 2)
+    primary_role = str(parts_champ["role"].mode().iloc[0]) if not parts_champ.empty else "MID"
+
+    return {
+        "champion": {
+            **meta,
+            "role": primary_role,
+            "games": n_games,
+            "win_rate": wr,
+            "pick_rate": pick_rate,
+            "kda": round(
+                (float(parts_champ["kills"].mean()) + float(parts_champ["assists"].mean()))
+                / max(1.0, float(parts_champ["deaths"].mean())),
+                2,
+            ),
+            "blindability": bd["blindability"],
+            "counter_risk_pct": bd["counter_risk_pct"],
+            "true_spread_pct": bd["true_spread_pct"],
+            "role_spreads": bd["role_spreads"],
+            "centrality": node.get("centrality", 50.0),
+            "cluster_name": node.get("cluster_name", "Generalist"),
+            "fiedler": node.get("fiedler", 0.0),
+            "mastery_delta": mastery["mastery_delta"],
+            "scaling_archetype": scaling["archetype"],
+        },
+        "context": context,
+        "item_slots": item_slots,
+        "runes": runes,
+        "scaling": scaling,
+        "mastery": mastery,
+        "synergies": best_synergies,
+        "counters_strong": best_vs,
+        "counters_weak": worst_vs,
+    }
+
+
+@router.get("/matchups/{champ_a}/{champ_b}")
+def matchup_detail(
+    champ_a: int,
+    champ_b: int,
+    start_date: str | None = Query(None),
+    end_date: str | None = Query(None),
+    tier: str | None = Query("ALL"),
+    region: str | None = Query("ALL"),
+) -> dict[str, Any]:
+    repo = get_repository()
+    f = _filters(start_date, end_date, tier, region, "ALL")
+
+    bundle = _get_pair_bundle(repo, start_date, end_date, tier, region)
+    parts_all = bundle["parts_all"]
+    pair_all = bundle["pair_all"]
+    pair_counter = pair_all[pair_all["relation"] == "counter"] if not pair_all.empty else pair_all
+    counters_df = compute_regularized_pairs(pair_counter, parts_all, "counter", min_games=1, same_role_only=False)
+    row = counters_df[(counters_df["champ_a"] == champ_a) & (counters_df["champ_b"] == champ_b)]
+
+    if not row.empty:
+        total_games = int(row["games"].sum())
+        total_wins = int(row["wins"].sum())
+        raw_wr = total_wins / max(1, total_games)
+        exp_wr = float(row["expected_wr"].mean())
+        raw_delta = raw_wr - exp_wr
+        shrunk_delta = float(row["shrunk_delta"].mean())
+        summary = {
+            "games": total_games,
+            "win_rate": round(raw_wr * 100.0, 2),
+            "expected_wr": round(exp_wr * 100.0, 2),
+            "raw_delta": round(raw_delta * 100.0, 2),
+            "shrunk_delta": round(shrunk_delta * 100.0, 2),
+        }
+    else:
+        summary = {"games": 0, "win_rate": 50.0, "expected_wr": 50.0, "raw_delta": 0.0, "shrunk_delta": 0.0}
+
+    scaling_a = compute_scaling_curve(repo.fetch_scaling_minutes(f, champion_id=champ_a))
+    scaling_b = compute_scaling_curve(repo.fetch_scaling_minutes(f, champion_id=champ_b))
+
+    matchup_items = repo.fetch_matchup_item_events(f, champ_a, champ_b)
+    item_slots = aggregate_item_slots(matchup_items, min_games=3, min_pick_share=0.05)
+
+    tier_df = repo.fetch_matchup_tier_breakdown(f, champ_a, champ_b)
+    tier_rows: list[dict[str, Any]] = []
+    if not tier_df.empty:
+        tier_map = {str(r["avg_tier"]): r for _, r in tier_df.iterrows()}
+        for t in TIER_ORDER:
+            if t in tier_map:
+                tr = tier_map[t]
+                n = int(tr["games"])
+                tier_rows.append({
+                    "tier": t,
+                    "games": n,
+                    "win_rate": round(float(tr["wins"]) / max(1, n) * 100.0, 2),
+                })
+
+    return {
+        "champ_a": ddragon.get_champion(champ_a),
+        "champ_b": ddragon.get_champion(champ_b),
+        "summary": summary,
+        "scaling_a": scaling_a,
+        "scaling_b": scaling_b,
+        "item_slots": item_slots,
+        "tier_breakdown": tier_rows,
+    }
+
+
+@router.get("/spectral")
+def spectral_explorer(
+    start_date: str | None = Query(None),
+    end_date: str | None = Query(None),
+    tier: str | None = Query("ALL"),
+    region: str | None = Query("ALL"),
+) -> dict[str, Any]:
+    skey = _cache_key(start_date, end_date, tier, region, "ALL")
+    cached_spec = spectral_cache.get(skey)
+    if cached_spec is not None:
+        return cached_spec
+    repo = get_repository()
+    bundle = _get_pair_bundle(repo, start_date, end_date, tier, region)
+    topo = bundle["topo"]
+    spectral_cache.set(skey, topo)
+    return topo
+
+
+class DraftRecommendRequest(BaseModel):
+    allies: list[int] = []
+    enemies: list[int] = []
+    target_role: str | None = "ALL"
+    start_date: str | None = None
+    end_date: str | None = None
+    tier: str | None = "ALL"
+    region: str | None = "ALL"
+
+
+@router.post("/draft/recommend")
+def draft_recommend(body: DraftRecommendRequest) -> dict[str, Any]:
+    repo = get_repository()
+    bundle = _get_pair_bundle(repo, body.start_date, body.end_date, body.tier, body.region)
+    recs = recommend_draft_picks(
+        allies=body.allies,
+        enemies=body.enemies,
+        target_role=body.target_role,
+        topology=bundle["topo"],
+        synergy_df=bundle["synergy_df"],
+        counters_df=bundle["counters_all"],
+        top_n=8,
+    )
+    return {"recommendations": recs}

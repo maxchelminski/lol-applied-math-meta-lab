@@ -1,0 +1,179 @@
+"""Unit and integration tests for League Meta Lab backend."""
+
+from __future__ import annotations
+
+import datetime as dt
+
+import pytest
+from fastapi.testclient import TestClient
+
+from app.analytics.interactions import compute_blindability_scores, compute_regularized_pairs
+from app.analytics.mastery import compute_mastery_curve
+from app.analytics.scaling import compute_scaling_curve
+from app.analytics.spectral import compute_spectral_topology, recommend_draft_picks
+from app.analytics.wpa import aggregate_item_slots, aggregate_item_slots_conditioned
+from app.cache import clear_caches, pair_bundle_cache
+from app.config import get_settings
+from app.main import app
+from app.storage.repository import QueryFilters, get_repository
+
+
+@pytest.fixture(scope="module")
+def client() -> TestClient:
+    with TestClient(app) as c:
+        yield c
+
+
+def test_health(client: TestClient) -> None:
+    r = client.get("/health")
+    assert r.status_code == 200
+    assert r.json()["status"] == "ok"
+
+
+def test_auth_gate_blocks_unauthenticated(client: TestClient) -> None:
+    r = client.get("/api/v1/meta")
+    assert r.status_code == 401
+
+    bad = client.post("/api/auth/login", json={"password": "wrong-password"})
+    assert bad.status_code == 401
+
+
+def test_auth_login_and_meta_range(client: TestClient) -> None:
+    settings = get_settings()
+    ok = client.post("/api/auth/login", json={"password": settings.auth_password})
+    assert ok.status_code == 200
+    assert ok.json()["authenticated"] is True
+
+    me = client.get("/api/auth/me")
+    assert me.status_code == 200
+    assert me.json()["authenticated"] is True
+
+    # Query >30 day calendar window (60 days)
+    clear_caches()
+    assert len(pair_bundle_cache) == 0
+    end = dt.date.today()
+    start = end - dt.timedelta(days=60)
+    r = client.get(f"/api/v1/meta?start_date={start}&end_date={end}&tier=ALL&region=ALL")
+    assert r.status_code == 200
+    data = r.json()
+    assert len(data["champions"]) >= 20
+    assert data["total_matches_sampled"] > 0
+    assert len(pair_bundle_cache) >= 1
+
+    meta_info = client.get("/api/v1/filters/metadata")
+    assert meta_info.status_code == 200
+    assert meta_info.json()["data_source"] in ("demo", "live")
+
+
+def test_champion_detail_and_contextual_wpa(client: TestClient) -> None:
+    # Aatrox (266)
+    r_all = client.get("/api/v1/champions/266?context=all")
+    assert r_all.status_code == 200
+    d = r_all.json()
+    assert d["champion"]["id"] == 266
+    assert len(d["item_slots"]) >= 3
+    # Ensure Lolalytics-style slots exist and no time row is returned
+    labels = [s["slot_label"] for s in d["item_slots"]]
+    assert "Starting" in labels
+    assert "Boots" in labels
+    assert "Item 1" in labels
+    for slot in d["item_slots"]:
+        for item in slot["items"]:
+            assert "wpa" in item
+            assert "initial_wp" in item
+            assert "avg_time" not in item
+
+    assert "counter_risk_pct" in d["champion"]
+    assert "true_spread_pct" in d["champion"]
+    assert len(d["champion"]["role_spreads"]) == 5
+    assert len(d["scaling"]["points"]) >= 3
+    assert "power_per_min" in d["scaling"]["points"][0]
+    assert len(d["mastery"]["buckets"]) >= 2
+
+    # Contextual WPA filter
+    r_tank = client.get("/api/v1/champions/266?context=vs_tank")
+    assert r_tank.status_code == 200
+    assert r_tank.json()["context"] == "vs_tank"
+
+
+def test_conditional_item_wpa_endpoint(client: TestClient) -> None:
+    r_base = client.get("/api/v1/champions/266/items?context=all")
+    assert r_base.status_code == 200
+    base = r_base.json()
+    assert base["champion_id"] == 266
+    assert base["context"] == "all"
+    assert base["conditioned_matches"] > 0
+    assert len(base["item_slots"]) >= 3
+
+    slot2 = next((s for s in base["item_slots"] if s["slot_index"] == 2), None)
+    assert slot2 is not None and len(slot2["items"]) >= 1
+    first_item_id = slot2["items"][0]["item_id"]
+
+    # Condition on real Item 1 (slot 2), plus ignore malformed tokens safely
+    r_cond = client.get(f"/api/v1/champions/266/items?context=all&selected=2:{first_item_id},bad,99:abc")
+    assert r_cond.status_code == 200
+    cond = r_cond.json()
+    assert cond["selected"] == {"2": first_item_id}
+    assert 0 < cond["conditioned_matches"] < base["conditioned_matches"]
+    assert len(cond["item_slots"]) >= 1
+    # Slot 2 itself should remain switchable
+    cond_slot2 = next((s for s in cond["item_slots"] if s["slot_index"] == 2), None)
+    assert cond_slot2 is not None and len(cond_slot2["items"]) >= 1
+
+
+def test_matchup_deep_dive(client: TestClient) -> None:
+    # Malphite (54) vs Jax (24)
+    r = client.get("/api/v1/matchups/54/24")
+    assert r.status_code == 200
+    d = r.json()
+    assert d["champ_a"]["id"] == 54
+    assert d["champ_b"]["id"] == 24
+    assert "shrunk_delta" in d["summary"]
+    assert "points" in d["scaling_a"]
+    assert "points" in d["scaling_b"]
+
+
+def test_spectral_and_draft_recommend(client: TestClient) -> None:
+    r = client.get("/api/v1/spectral")
+    assert r.status_code == 200
+    spec = r.json()
+    assert len(spec["nodes"]) >= 20
+    assert len(spec["clusters"]) >= 2
+    assert all(c["name"].startswith("Archetype ") for c in spec["clusters"])
+
+    rec = client.post(
+        "/api/v1/draft/recommend",
+        json={"allies": [157], "enemies": [24], "target_role": "TOP"},
+    )
+    assert rec.status_code == 200
+    recs = rec.json()["recommendations"]
+    assert len(recs) >= 1
+    assert all(x["champion_id"] not in (157, 24) for x in recs)
+
+
+def test_direct_analytics_engines() -> None:
+    repo = get_repository()
+    f = QueryFilters()
+    parts = repo.fetch_participants(f)
+    pairs = repo.fetch_pair_stats(f)
+    syn = compute_regularized_pairs(pairs, parts, "synergy", min_games=5)
+    ctr = compute_regularized_pairs(pairs, parts, "counter", min_games=5)
+    assert not syn.empty
+    assert not ctr.empty
+    blind = compute_blindability_scores(ctr)
+    assert len(blind) >= 20
+    topo = compute_spectral_topology(syn, ctr, parts, blind)
+    assert len(topo["nodes"]) >= 20
+    recs = recommend_draft_picks([222], [89], "SUPPORT", topo, syn, ctr, top_n=5)
+    assert len(recs) >= 1
+
+    # Scaling & mastery direct checks
+    sc = compute_scaling_curve(repo.fetch_scaling_minutes(f, champion_id=222))
+    assert sc["archetype"] in ("Rising", "Falling", "U-Shaped", "Inverted-U", "Flat")
+    mc = compute_mastery_curve(repo.fetch_participants(f, champion_id=222))
+    assert "mastery_delta" in mc
+    slots = aggregate_item_slots(repo.fetch_item_events(f, champion_id=222), min_games=10)
+    assert len(slots) >= 2
+    cond_slots, cond_count = aggregate_item_slots_conditioned(repo.fetch_item_events(f, champion_id=222), selected=None, min_games=10)
+    assert len(cond_slots) == len(slots)
+    assert cond_count > 0

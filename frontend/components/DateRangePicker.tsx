@@ -1,0 +1,324 @@
+"use client";
+
+import { useEffect, useMemo, useRef, useState } from "react";
+import { Calendar, ChevronLeft, ChevronRight } from "lucide-react";
+
+export interface DateRangePickerProps {
+  startDate: string;
+  endDate: string;
+  onChange: (start: string, end: string) => void;
+}
+
+const WEEKDAYS = ["Su", "Mo", "Tu", "We", "Th", "Fr", "Sa"];
+const MONTHS = [
+  "January",
+  "February",
+  "March",
+  "April",
+  "May",
+  "June",
+  "July",
+  "August",
+  "September",
+  "October",
+  "November",
+  "December",
+];
+const MONTHS_SHORT = [
+  "Jan",
+  "Feb",
+  "Mar",
+  "Apr",
+  "May",
+  "Jun",
+  "Jul",
+  "Aug",
+  "Sep",
+  "Oct",
+  "Nov",
+  "Dec",
+];
+
+function parseISO(iso: string): Date {
+  const [y, m, d] = iso.split("-").map(Number);
+  if (!y || !m || !d) return new Date();
+  return new Date(y, m - 1, d);
+}
+
+function toISO(d: Date): string {
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, "0");
+  const day = String(d.getDate()).padStart(2, "0");
+  return `${y}-${m}-${day}`;
+}
+
+function diffDays(startIso: string, endIso: string): number {
+  const a = parseISO(startIso);
+  const b = parseISO(endIso);
+  const ms = Math.abs(b.getTime() - a.getTime());
+  return Math.round(ms / 86_400_000);
+}
+
+function formatRangeLabel(startIso: string, endIso: string): string {
+  const s = parseISO(startIso);
+  const e = parseISO(endIso);
+  const sStr = `${MONTHS_SHORT[s.getMonth()]} ${s.getDate()}`;
+  const eStr = `${MONTHS_SHORT[e.getMonth()]} ${e.getDate()}`;
+  const days = diffDays(startIso, endIso);
+  if (s.getFullYear() === e.getFullYear()) {
+    return `${sStr} – ${eStr}, ${e.getFullYear()} · ${days}d`;
+  }
+  return `${sStr}, ${s.getFullYear()} – ${eStr}, ${e.getFullYear()} · ${days}d`;
+}
+
+function buildMonthGrid(year: number, month: number): (Date | null)[] {
+  const firstDay = new Date(year, month, 1).getDay();
+  const daysInMonth = new Date(year, month + 1, 0).getDate();
+  const cells: (Date | null)[] = [];
+  for (let i = 0; i < firstDay; i++) cells.push(null);
+  for (let d = 1; d <= daysInMonth; d++) cells.push(new Date(year, month, d));
+  while (cells.length % 7 !== 0) cells.push(null);
+  return cells;
+}
+
+const PRESETS: { id: string; label: string; days: number | null }[] = [
+  { id: "14", label: "14d", days: 14 },
+  { id: "30", label: "30d", days: 30 },
+  { id: "60", label: "60d", days: 60 },
+  { id: "90", label: "90d", days: 90 },
+  { id: "all", label: "All", days: null },
+];
+
+export function DateRangePicker({ startDate, endDate, onChange }: DateRangePickerProps) {
+  const [open, setOpen] = useState(false);
+  const [viewDate, setViewDate] = useState<Date>(() => parseISO(endDate));
+  const [pendingStart, setPendingStart] = useState<string | null>(null);
+  const [hoveredDate, setHoveredDate] = useState<string | null>(null);
+  const rootRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (rootRef.current && !rootRef.current.contains(e.target as Node)) {
+        setOpen(false);
+        setPendingStart(null);
+        setHoveredDate(null);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setOpen(false);
+        setPendingStart(null);
+        setHoveredDate(null);
+      }
+    };
+    document.addEventListener("mousedown", onPointerDown);
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", onPointerDown);
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [open]);
+
+  const handleToggle = () => {
+    if (!open) {
+      setViewDate(parseISO(endDate));
+      setPendingStart(null);
+      setHoveredDate(null);
+    }
+    setOpen((v) => !v);
+  };
+
+  const viewYear = viewDate.getFullYear();
+  const viewMonth = viewDate.getMonth();
+  const cells = useMemo(() => buildMonthGrid(viewYear, viewMonth), [viewYear, viewMonth]);
+
+  const previewStart = useMemo(() => {
+    if (pendingStart && hoveredDate) {
+      return pendingStart <= hoveredDate ? pendingStart : hoveredDate;
+    }
+    return pendingStart ?? startDate;
+  }, [pendingStart, hoveredDate, startDate]);
+
+  const previewEnd = useMemo(() => {
+    if (pendingStart && hoveredDate) {
+      return pendingStart <= hoveredDate ? hoveredDate : pendingStart;
+    }
+    return pendingStart ?? endDate;
+  }, [pendingStart, hoveredDate, endDate]);
+
+  const currentDays = useMemo(() => diffDays(startDate, endDate), [startDate, endDate]);
+
+  const handleDayClick = (iso: string) => {
+    if (!pendingStart) {
+      setPendingStart(iso);
+      setHoveredDate(iso);
+      return;
+    }
+    const s = pendingStart <= iso ? pendingStart : iso;
+    const e = pendingStart <= iso ? iso : pendingStart;
+    onChange(s, e);
+    setPendingStart(null);
+    setHoveredDate(null);
+    setOpen(false);
+  };
+
+  const handlePreset = (days: number | null) => {
+    const end = new Date();
+    const start = new Date();
+    if (days === null) {
+      start.setFullYear(2024, 0, 1);
+    } else {
+      start.setDate(end.getDate() - days);
+    }
+    const sIso = toISO(start);
+    const eIso = toISO(end);
+    onChange(sIso, eIso);
+    setViewDate(end);
+    setPendingStart(null);
+    setHoveredDate(null);
+    setOpen(false);
+  };
+
+  const shiftMonth = (delta: number) => {
+    setViewDate(new Date(viewYear, viewMonth + delta, 1));
+  };
+
+  return (
+    <div ref={rootRef} className="relative">
+      <button
+        type="button"
+        onClick={handleToggle}
+        className={`inline-flex h-8 items-center gap-2 rounded-lg bg-[#0e1118] px-3 text-xs font-medium text-zinc-200 ring-1 transition-all cursor-pointer ${
+          open
+            ? "ring-indigo-400/50 bg-[#141824] text-white"
+            : "ring-white/[0.08] hover:ring-white/[0.16] hover:bg-[#141824]"
+        }`}
+      >
+        <Calendar className="h-3.5 w-3.5 text-emerald-400 shrink-0" />
+        <span className="font-mono tracking-tight whitespace-nowrap">
+          {formatRangeLabel(startDate, endDate)}
+        </span>
+      </button>
+
+      {open && (
+        <div className="absolute left-0 top-[calc(100%+8px)] z-50 flex overflow-hidden rounded-xl border border-white/[0.12] bg-[#0d1017] shadow-2xl shadow-black/85">
+          {/* Quick Presets Column */}
+          <div className="flex w-[92px] flex-col gap-1 border-r border-white/[0.07] bg-[#0b0e15] p-2">
+            <span className="px-2 pb-1 pt-1 text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
+              Presets
+            </span>
+            {PRESETS.map((p) => {
+              const isActive =
+                p.days === null ? startDate === "2024-01-01" : currentDays === p.days;
+              return (
+                <button
+                  key={p.id}
+                  type="button"
+                  onClick={() => handlePreset(p.days)}
+                  className={`flex h-7 items-center justify-between rounded-md px-2.5 text-xs font-medium transition-colors cursor-pointer ${
+                    isActive
+                      ? "bg-emerald-500/15 text-emerald-300 ring-1 ring-emerald-400/30"
+                      : "text-zinc-400 hover:bg-white/[0.06] hover:text-zinc-100"
+                  }`}
+                >
+                  <span>{p.label}</span>
+                </button>
+              );
+            })}
+          </div>
+
+          {/* Interactive Month Calendar */}
+          <div className="w-[264px] p-3">
+            <div className="mb-2.5 flex items-center justify-between">
+              <button
+                type="button"
+                onClick={() => shiftMonth(-1)}
+                className="flex h-7 w-7 items-center justify-center rounded-md text-zinc-400 hover:bg-white/[0.07] hover:text-zinc-100 transition-colors cursor-pointer"
+                aria-label="Previous month"
+              >
+                <ChevronLeft className="h-4 w-4" />
+              </button>
+              <span className="text-[13px] font-semibold text-zinc-100">
+                {MONTHS[viewMonth]} {viewYear}
+              </span>
+              <button
+                type="button"
+                onClick={() => shiftMonth(1)}
+                className="flex h-7 w-7 items-center justify-center rounded-md text-zinc-400 hover:bg-white/[0.07] hover:text-zinc-100 transition-colors cursor-pointer"
+                aria-label="Next month"
+              >
+                <ChevronRight className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="mb-1 grid grid-cols-7 text-center">
+              {WEEKDAYS.map((wd) => (
+                <span
+                  key={wd}
+                  className="py-1 text-[10px] font-medium uppercase tracking-wide text-zinc-500"
+                >
+                  {wd}
+                </span>
+              ))}
+            </div>
+
+            <div className="grid grid-cols-7 gap-y-0.5">
+              {cells.map((date, idx) => {
+                if (!date) {
+                  return <div key={`empty-${idx}`} className="h-8" />;
+                }
+                const iso = toISO(date);
+                const isStart = iso === previewStart;
+                const isEnd = iso === previewEnd;
+                const isEndpoint = isStart || isEnd;
+                const inRange = iso > previewStart && iso < previewEnd;
+
+                return (
+                  <div
+                    key={iso}
+                    className={`flex h-8 items-center justify-center ${
+                      inRange
+                        ? "bg-emerald-500/12"
+                        : isStart && previewStart !== previewEnd
+                        ? "rounded-l-md bg-gradient-to-r from-transparent to-emerald-500/12"
+                        : isEnd && previewStart !== previewEnd
+                        ? "rounded-r-md bg-gradient-to-l from-transparent to-emerald-500/12"
+                        : ""
+                    }`}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => handleDayClick(iso)}
+                      onMouseEnter={() => {
+                        if (pendingStart) setHoveredDate(iso);
+                      }}
+                      className={`flex h-7 w-7 items-center justify-center rounded-md font-mono text-[11.5px] transition-colors cursor-pointer ${
+                        isEndpoint
+                          ? "bg-emerald-500 font-semibold text-zinc-950 shadow-sm shadow-emerald-500/30"
+                          : inRange
+                          ? "text-emerald-200 hover:bg-emerald-500/25"
+                          : "text-zinc-300 hover:bg-white/[0.08] hover:text-white"
+                      }`}
+                    >
+                      {date.getDate()}
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+
+            <div className="mt-2.5 flex items-center justify-between border-t border-white/[0.06] pt-2 text-[11px] text-zinc-500">
+              <span>
+                {pendingStart ? "Select end date…" : "Click start date"}
+              </span>
+              <span className="font-mono text-zinc-400">
+                {pendingStart ?? `${currentDays}d`}
+              </span>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="64" y2="64" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#111827"/>
+      <stop offset="100%" stop-color="#07090e"/>
+    </linearGradient>
+    <linearGradient id="gold" x1="16" y1="8" x2="48" y2="56" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#fde68a"/>
+      <stop offset="48%" stop-color="#d97706"/>
+      <stop offset="100%" stop-color="#92400e"/>
+    </linearGradient>
+    <linearGradient id="gem" x1="32" y1="15" x2="32" y2="49" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#6ee7b7"/>
+      <stop offset="50%" stop-color="#10b981"/>
+      <stop offset="100%" stop-color="#047857"/>
+    </linearGradient>
+    <linearGradient id="gemShine" x1="22" y1="18" x2="42" y2="34" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.45"/>
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0"/>
+    </linearGradient>
+  </defs>
+  <rect width="64" height="64" rx="14" fill="url(#bg)"/>
+  <rect x="1.5" y="1.5" width="61" height="61" rx="12.5" stroke="#d97706" stroke-opacity="0.35" stroke-width="1.5"/>
+  <!-- Outer Hextech Shield Frame -->
+  <path d="M32 7L51 16.5L47 41.5L32 57L17 41.5L13 16.5L32 7Z" fill="#0d1320" stroke="url(#gold)" stroke-width="2.75" stroke-linejoin="round"/>
+  <!-- Inner Faceted Emerald/Hextech Crystal -->
+  <path d="M32 14L43 32L32 50L21 32L32 14Z" fill="url(#gem)"/>
+  <path d="M32 14L43 32L32 32L32 14Z" fill="url(#gemShine)"/>
+  <path d="M32 14L21 32L32 32L32 14Z" fill="#059669" fill-opacity="0.25"/>
+  <path d="M32 50L21 32L32 32L32 50Z" fill="#064e3b" fill-opacity="0.45"/>
+  <!-- Subtle Gold Center Node / Sightline -->
+  <path d="M32 23L37.5 32L32 41L26.5 32L32 23Z" fill="#0a0c10" fill-opacity="0.5" stroke="#fde68a" stroke-opacity="0.75" stroke-width="1.25"/>
+  <circle cx="32" cy="32" r="2.2" fill="#a7f3d0"/>
+  <!-- Corner Gold Wing Accents -->
+  <path d="M13 16.5L21 20M51 16.5L43 20" stroke="#fde68a" stroke-opacity="0.5" stroke-width="1.5" stroke-linecap="round"/>
+</svg>
