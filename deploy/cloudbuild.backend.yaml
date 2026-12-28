@@ -1,0 +1,11 @@
+steps:
+  - name: "gcr.io/cloud-builders/docker"
+    args:
+      - build
+      - -f
+      - deploy/Dockerfile.backend
+      - -t
+      - us-central1-docker.pkg.dev/lolappliedmath/league-meta-lab/backend:latest
+      - .
+images:
+  - us-central1-docker.pkg.dev/lolappliedmath/league-meta-lab/backend:latest

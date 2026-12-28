@@ -23,7 +23,11 @@ export default function LoginPage() {
         body: JSON.stringify({ password }),
       });
       if (!res.ok) {
-        setError("Incorrect passphrase. Please try again.");
+        if (res.status === 401) {
+          setError("Incorrect passphrase. Please try again.");
+        } else {
+          setError(`API server error (HTTP ${res.status}). Check backend service.`);
+        }
         return;
       }
       router.push("/");

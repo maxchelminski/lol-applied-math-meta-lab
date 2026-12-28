@@ -2,7 +2,7 @@
 -- Free tier includes 10 GB storage + 1 TB queries/month.
 
 CREATE SCHEMA IF NOT EXISTS `league_meta_lab`
-OPTIONS(location="US");
+OPTIONS(location="us-central1");
 
 CREATE TABLE IF NOT EXISTS `league_meta_lab.matches` (
   match_id STRING NOT NULL,
@@ -81,6 +81,9 @@ CREATE TABLE IF NOT EXISTS `league_meta_lab.scaling_minute_scored` (
   gold_diff FLOAT64 NOT NULL,
   xp_diff FLOAT64 NOT NULL,
   avg_rank_num FLOAT64 NOT NULL,
+  wp_t FLOAT64 NOT NULL,
+  wp_t_plus_1 FLOAT64 NOT NULL,
+  delta_wp_per_min FLOAT64 NOT NULL,
   expected_wp FLOAT64 NOT NULL,
   actual_win FLOAT64 NOT NULL,
   causal_power_residual FLOAT64 NOT NULL

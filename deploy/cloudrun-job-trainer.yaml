@@ -9,17 +9,17 @@ spec:
         spec:
           timeoutSeconds: 1800
           containers:
-            - image: us-central1-docker.pkg.dev/YOUR_PROJECT_ID/league-meta-lab/backend:latest
+            - image: us-central1-docker.pkg.dev/lolappliedmath/league-meta-lab/backend:latest
               command: ["python", "-m", "app.analytics.pipeline"]
               args: ["--train"]
               env:
                 - name: STORAGE_BACKEND
-                  value: "duckdb"
+                  value: "bigquery"
                 - name: GCP_PROJECT_ID
-                  value: "YOUR_PROJECT_ID"
+                  value: "lolappliedmath"
                 - name: BQ_DATASET
                   value: "league_meta_lab"
               resources:
                 limits:
-                  cpu: "2"
-                  memory: "2Gi"
+                  cpu: "1"
+                  memory: "1Gi"

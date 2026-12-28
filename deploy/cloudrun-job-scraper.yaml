@@ -9,18 +9,18 @@ spec:
         spec:
           timeoutSeconds: 3600
           containers:
-            - image: us-central1-docker.pkg.dev/YOUR_PROJECT_ID/league-meta-lab/backend:latest
+            - image: us-central1-docker.pkg.dev/lolappliedmath/league-meta-lab/backend:latest
               command: ["python", "-m", "app.ingestion.scraper"]
-              args: ["--regions", "na1,euw1,kr", "--seeds-per-region", "400", "--days", "2", "--max-matches-per-region", "600"]
+              args: ["--regions", "na1,euw1,kr", "--seeds-per-region", "300", "--days", "2", "--max-matches-per-region", "600", "--load-bigquery"]
               env:
                 - name: STORAGE_BACKEND
                   value: "bigquery"
                 - name: GCP_PROJECT_ID
-                  value: "YOUR_PROJECT_ID"
+                  value: "lolappliedmath"
                 - name: BQ_DATASET
                   value: "league_meta_lab"
                 - name: GCS_BUCKET
-                  value: "YOUR_BUCKET_NAME"
+                  value: "lolappliedmath-data"
                 - name: RIOT_API_KEY
                   valueFrom:
                     secretKeyRef:
@@ -29,4 +29,4 @@ spec:
               resources:
                 limits:
                   cpu: "1"
-                  memory: "1Gi"
+                  memory: "512Mi"

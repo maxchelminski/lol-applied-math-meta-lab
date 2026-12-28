@@ -327,6 +327,30 @@ def parse_match_and_timeline(
     return match_row, participants_rows, item_rows, scaling_rows, pair_rows
 
 
+def fetch_existing_bq_match_ids(project_id: str, dataset: str, days_back: int = 14) -> set[str]:
+    """Fetch recent match_ids from BigQuery to avoid re-scraping duplicates."""
+    from google.cloud import bigquery
+
+    if not project_id or not dataset:
+        return set()
+    try:
+        bq = bigquery.Client(project=project_id)
+        query = (
+            f"SELECT DISTINCT match_id FROM `{project_id}.{dataset}.matches` "
+            "WHERE match_date >= DATE_SUB(CURRENT_DATE(), INTERVAL @days DAY)"
+        )
+        job_config = bigquery.QueryJobConfig(
+            query_parameters=[bigquery.ScalarQueryParameter("days", "INT64", max(1, int(days_back)))]
+        )
+        rows = bq.query(query, job_config=job_config).result()
+        ids = {str(r.match_id) for r in rows if r.match_id}
+        logger.info("Loaded %d existing match_id(s) from BigQuery (%d-day lookback)", len(ids), days_back)
+        return ids
+    except Exception as exc:
+        logger.warning("Failed to fetch existing BigQuery match_ids: %s (continuing without dedup cache)", exc)
+        return set()
+
+
 async def scrape_region(
     client: RiotAPIClient,
     region: str,
@@ -334,8 +358,10 @@ async def scrape_region(
     days_back: int,
     max_matches: int,
     out_dir: Path,
-) -> None:
+    existing_match_ids: set[str] | None = None,
+) -> int:
     logger.info("Starting region=%s seeds=%d days=%d max_matches=%d", region, seeds_target, days_back, max_matches)
+    existing = existing_match_ids or set()
     seeds: list[tuple[str, str]] = []
     for tier, divs in DISTRIBUTION.items():
         for div, pct in divs.items():
@@ -356,15 +382,22 @@ async def scrape_region(
 
     start_time = int((dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=days_back)).timestamp())
     seen_matches: dict[str, str] = {}
+    skipped_existing = 0
     for puuid, tier in seeds:
         mids = await client.get_match_ids(region, puuid, count=10, start_time=start_time)
         for mid in mids:
+            if mid in existing:
+                skipped_existing += 1
+                continue
             if mid not in seen_matches:
                 seen_matches[mid] = tier
             if len(seen_matches) >= max_matches:
                 break
         if len(seen_matches) >= max_matches:
             break
+
+    if skipped_existing:
+        logger.info("Region %s: skipped %d already-ingested match_id(s)", region, skipped_existing)
 
     matches_buf, parts_buf, items_buf, scaling_buf, pairs_buf = [], [], [], [], []
     for idx, (mid, tier) in enumerate(seen_matches.items(), 1):
@@ -378,12 +411,14 @@ async def scrape_region(
         items_buf.extend(it)
         scaling_buf.extend(sc)
         pairs_buf.extend(pr)
+        if existing_match_ids is not None:
+            existing_match_ids.add(mid)
         if idx % 25 == 0:
             logger.info("Region %s: scraped %d/%d matches", region, idx, len(seen_matches))
 
     if not matches_buf:
-        logger.warning("Region %s produced 0 matches", region)
-        return
+        logger.warning("Region %s produced 0 new matches", region)
+        return 0
 
     stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d")
     part_dir = out_dir / f"region={region}" / f"date={stamp}"
@@ -402,6 +437,7 @@ async def scrape_region(
         )
         df_pairs.to_parquet(part_dir / "pair_stats_daily.parquet", index=False)
     logger.info("Region %s complete: saved %d matches to %s", region, len(matches_buf), part_dir)
+    return len(matches_buf)
 
 
 def load_scraped_parquet_into_duckdb(parquet_dir: Path, duckdb_path: str) -> None:
@@ -457,6 +493,119 @@ def load_scraped_parquet_into_duckdb(parquet_dir: Path, duckdb_path: str) -> Non
     )
 
 
+def load_scraped_parquet_into_bigquery(
+    parquet_dir: Path,
+    project_id: str,
+    dataset: str,
+    gcs_bucket: str = "",
+    cleanup_local: bool = False,
+) -> None:
+    """Upload daily live Parquet partitions to GCS (optional) and append to BigQuery (never reads demo/)."""
+    from google.cloud import bigquery, storage
+    from app.storage.schema import TABLE_NAMES
+
+    bq = bigquery.Client(project=project_id)
+    gcs_client = storage.Client(project=project_id) if gcs_bucket else None
+    bucket = gcs_client.bucket(gcs_bucket) if (gcs_client and gcs_bucket) else None
+
+    match_files = sorted(parquet_dir.glob("region=*/date=*/matches.parquet"))
+    if not match_files:
+        logger.warning("No live matches.parquet found under %s/region=*/date=*/; skipping BigQuery load.", parquet_dir)
+        return
+
+    batch_id = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    uploaded_files: list[Path] = []
+    for table in TABLE_NAMES:
+        files = sorted(parquet_dir.glob(f"region=*/date=*/{table}.parquet"))
+        if not files:
+            continue
+        if bucket:
+            for f in files:
+                rel_parent = f.parent.relative_to(parquet_dir).as_posix()
+                blob_name = f"parquet/{rel_parent}/{f.stem}_{batch_id}{f.suffix}" if cleanup_local else f"parquet/{f.relative_to(parquet_dir).as_posix()}"
+                blob = bucket.blob(blob_name)
+                blob.upload_from_filename(str(f))
+
+        dfs = [pd.read_parquet(f) for f in files]
+        combined = pd.concat(dfs, ignore_index=True)
+        if table == "matches":
+            combined = combined.drop_duplicates(subset=["match_id"])
+
+        table_id = f"{project_id}.{dataset}.{table}"
+        job_config = bigquery.LoadJobConfig(write_disposition=bigquery.WriteDisposition.WRITE_APPEND)
+        job = bq.load_table_from_dataframe(combined, table_id, job_config=job_config)
+        job.result()
+        logger.info("Appended %d live rows into BigQuery %s", len(combined), table_id)
+        uploaded_files.extend(files)
+
+    if cleanup_local and uploaded_files:
+        removed = 0
+        for f in uploaded_files:
+            try:
+                f.unlink(missing_ok=True)
+                removed += 1
+            except OSError as exc:
+                logger.warning("Failed to remove local parquet %s: %s", f, exc)
+        # Prune empty date=* and region=* directories
+        for d in sorted(parquet_dir.glob("region=*/date=*"), reverse=True):
+            try:
+                if d.is_dir() and not any(d.iterdir()):
+                    d.rmdir()
+            except OSError:
+                pass
+        for d in sorted(parquet_dir.glob("region=*"), reverse=True):
+            try:
+                if d.is_dir() and not any(d.iterdir()):
+                    d.rmdir()
+            except OSError:
+                pass
+        logger.info("Cleaned up %d uploaded local parquet file(s) from %s", removed, parquet_dir)
+
+
+async def _run_scrape_cycle(
+    args: argparse.Namespace,
+    settings: Any,
+    regions: list[str],
+    existing_match_ids: set[str] | None,
+) -> int:
+    client = RiotAPIClient(settings.riot_api_key)
+    try:
+        counts = await asyncio.gather(
+            *[
+                scrape_region(
+                    client,
+                    r,
+                    args.seeds_per_region,
+                    args.days,
+                    args.max_matches_per_region,
+                    settings.resolved_parquet_dir,
+                    existing_match_ids=existing_match_ids,
+                )
+                for r in regions
+            ]
+        )
+    finally:
+        await client.close()
+
+    total_new = sum(counts)
+    logger.info("Scrape cycle complete: %d total new matches across %s", total_new, ",".join(regions))
+
+    if args.load_duckdb:
+        load_scraped_parquet_into_duckdb(settings.resolved_parquet_dir, str(settings.resolved_duckdb_path))
+    if args.load_bigquery and total_new > 0:
+        load_scraped_parquet_into_bigquery(
+            settings.resolved_parquet_dir,
+            settings.gcp_project_id,
+            settings.bq_dataset,
+            settings.gcs_bucket,
+            cleanup_local=args.cleanup_local,
+        )
+    if args.train and total_new > 0:
+        from app.analytics.pipeline import run_training_pipeline
+        run_training_pipeline()
+    return total_new
+
+
 async def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--regions", default="na1,euw1,kr")
@@ -464,6 +613,9 @@ async def main() -> None:
     parser.add_argument("--days", type=int, default=7)
     parser.add_argument("--max-matches-per-region", type=int, default=500)
     parser.add_argument("--load-duckdb", action="store_true", help="Load scraped Parquet partitions into DuckDB")
+    parser.add_argument("--load-bigquery", action="store_true", help="Upload scraped Parquet to GCS and append to BigQuery")
+    parser.add_argument("--cleanup-local", action="store_true", help="Delete uploaded local Parquet files after BigQuery load succeeds")
+    parser.add_argument("--loop-sleep-sec", type=int, default=0, help="If >0, run continuously sleeping this many seconds between cycles")
     parser.add_argument("--train", action="store_true", help="Run WPA & scaling training pipeline after loading")
     args = parser.parse_args()
 
@@ -473,30 +625,28 @@ async def main() -> None:
         raise SystemExit("RIOT_API_KEY is required to run the live scraper. Use seed_demo for local dev.")
 
     await ddragon.refresh()
-    client = RiotAPIClient(settings.riot_api_key)
-    try:
-        regions = [r.strip() for r in args.regions.split(",") if r.strip()]
-        await asyncio.gather(
-            *[
-                scrape_region(
-                    client,
-                    r,
-                    args.seeds_per_region,
-                    args.days,
-                    args.max_matches_per_region,
-                    settings.resolved_parquet_dir,
-                )
-                for r in regions
-            ]
+    regions = [r.strip() for r in args.regions.split(",") if r.strip()]
+    existing_match_ids: set[str] | None = None
+    if args.load_bigquery and settings.gcp_project_id and settings.bq_dataset:
+        existing_match_ids = fetch_existing_bq_match_ids(
+            settings.gcp_project_id,
+            settings.bq_dataset,
+            days_back=max(14, args.days + 7),
         )
-    finally:
-        await client.close()
 
-    if args.load_duckdb:
-        load_scraped_parquet_into_duckdb(settings.resolved_parquet_dir, str(settings.resolved_duckdb_path))
-    if args.train:
-        from app.analytics.pipeline import run_training_pipeline
-        run_training_pipeline()
+    if args.loop_sleep_sec and args.loop_sleep_sec > 0:
+        cycle = 0
+        while True:
+            cycle += 1
+            logger.info("=== Starting continuous scrape cycle #%d ===", cycle)
+            try:
+                await _run_scrape_cycle(args, settings, regions, existing_match_ids)
+            except Exception:
+                logger.exception("Scrape cycle #%d failed; will retry after sleep", cycle)
+            logger.info("Sleeping %ds before next scrape cycle", args.loop_sleep_sec)
+            await asyncio.sleep(args.loop_sleep_sec)
+    else:
+        await _run_scrape_cycle(args, settings, regions, existing_match_ids)
 
 
 if __name__ == "__main__":

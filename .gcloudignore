@@ -1,0 +1,15 @@
+.git/
+.gitignore
+.env
+backend/.env
+backend/.venv/
+backend/.pytest_cache/
+data/
+*.duckdb
+*.duckdb.wal
+*.parquet
+frontend/node_modules/
+frontend/.next/
+frontend/out/
+__pycache__/
+*.py[cod]
