@@ -62,7 +62,7 @@ def _build_positive_knn_adjacency(raw_vals: np.ndarray, k_neighbors: int) -> np.
     """Keep ONLY positive regularized synergy weights for top-k neighbors."""
     n = raw_vals.shape[0]
     k = min(k_neighbors, n - 1)
-    adj_knn = np.zeros_like(raw_vals)
+    adj_knn = np.zeros_like(raw_vals, dtype=np.float64)
     for i in range(n):
         row = raw_vals[i]
         for j in np.argsort(row)[-k:]:
@@ -78,11 +78,11 @@ def _compute_embedding(
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     n = raw_vals.shape[0]
     adj_knn = _build_positive_knn_adjacency(raw_vals, k_neighbors)
-    deg = np.sum(adj_knn, axis=1)
+    deg = np.sum(adj_knn, axis=1, dtype=np.float64)
     safe_deg = np.where(deg > 0, deg, 1.0)
     d_inv_sqrt = np.where(deg > 0, np.power(safe_deg, -0.5), 0.0)
     d_inv = np.diag(d_inv_sqrt)
-    l_sym = np.eye(n) - d_inv @ adj_knn @ d_inv
+    l_sym = np.asarray(np.eye(n, dtype=np.float64) - d_inv @ adj_knn @ d_inv, dtype=np.float64)
     evals, evecs = eigh(l_sym)
 
     # Skip zero eigenvalues from disconnected components
@@ -132,8 +132,8 @@ def compute_spectral_topology(
     if len(all_champs) < 4:
         return {"nodes": [], "clusters": []}
 
-    adj_df = piv.reindex(index=all_champs, columns=all_champs).fillna(0.0)
-    raw_vals = (0.5 * (adj_df + adj_df.T)).to_numpy(copy=True)
+    adj_df = piv.reindex(index=all_champs, columns=all_champs).fillna(0.0).astype(float)
+    raw_vals = (0.5 * (adj_df + adj_df.T)).to_numpy(dtype=np.float64, copy=True)
     np.fill_diagonal(raw_vals, 0.0)
 
     games_map, wr_map, role_map, flex_roles = _participant_maps(participants_df)
