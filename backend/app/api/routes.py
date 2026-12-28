@@ -12,7 +12,7 @@ from app.analytics.interactions import (
     compute_regularized_pairs,
     format_champion_pairs,
 )
-from app.analytics.mastery import compute_all_mastery_deltas, compute_mastery_curve
+from app.analytics.mastery import compute_all_mastery_deltas_from_summary, compute_mastery_curve
 from app.analytics.scaling import compute_all_scaling_archetypes, compute_scaling_curve
 from app.analytics.spectral import compute_spectral_topology, recommend_draft_picks
 from app.analytics.wpa import aggregate_item_slots, aggregate_item_slots_conditioned, aggregate_rune_wpa
@@ -81,15 +81,17 @@ def _get_pair_bundle(
     if cached is not None:
         return cast(dict[str, Any], cached)
     f_all = _filters(start_date, end_date, tier, region, "ALL")
-    parts_all = repo.fetch_participants(f_all)
+    parts_summary = repo.fetch_participant_summary(f_all)
+    match_count = repo.fetch_match_count(f_all)
     pair_all = repo.fetch_pair_stats(f_all)
-    synergy_df = compute_regularized_pairs(pair_all, parts_all, "synergy", min_games=5)
-    counters_all = compute_regularized_pairs(pair_all, parts_all, "counter", min_games=5, same_role_only=False)
+    synergy_df = compute_regularized_pairs(pair_all, parts_summary, "synergy", min_games=5)
+    counters_all = compute_regularized_pairs(pair_all, parts_summary, "counter", min_games=5, same_role_only=False)
     blind_details = compute_blindability_details(counters_all)
     blind_map = {k: v["blindability"] for k, v in blind_details.items()}
-    topo = compute_spectral_topology(synergy_df, counters_all, parts_all, blind_map)
+    topo = compute_spectral_topology(synergy_df, counters_all, parts_summary, blind_map)
     bundle = {
-        "parts_all": parts_all,
+        "parts_summary": parts_summary,
+        "total_matches": match_count,
         "pair_all": pair_all,
         "synergy_df": synergy_df,
         "counters_all": counters_all,
@@ -158,43 +160,48 @@ def meta_overview(
     repo = get_repository()
     f = _filters(start_date, end_date, tier, region, role)
     bundle = _get_pair_bundle(repo, start_date, end_date, tier, region)
-    parts_all_roles = bundle["parts_all"]
-    if parts_all_roles.empty:
+    parts_all_summary = bundle["parts_summary"]
+    if parts_all_summary.empty:
         return {"champions": [], "total_matches_sampled": 0}
 
     role_filter = f.role or "ALL"
     if role_filter == "ALL":
-        parts_df = parts_all_roles
+        parts_df = parts_all_summary
     else:
-        parts_df = parts_all_roles[parts_all_roles["role"].str.upper() == role_filter.upper()]
+        parts_df = parts_all_summary[parts_all_summary["role"].str.upper() == role_filter.upper()]
     if parts_df.empty:
         return {"champions": [], "total_matches_sampled": 0}
 
-    scaling_df = repo.fetch_scaling_minutes(f)
+    scaling_summary = repo.fetch_scaling_summary(f)
+    mastery_summary = repo.fetch_mastery_summary(f)
     blind_details = bundle["blind_details"]
     topo = bundle["topo"]
     node_map = {n["champion_id"]: n for n in topo.get("nodes", [])}
 
-    scaling_map = compute_all_scaling_archetypes(scaling_df)
-    mastery_map = compute_all_mastery_deltas(parts_df)
+    scaling_map = compute_all_scaling_archetypes(scaling_summary)
+    mastery_map = compute_all_mastery_deltas_from_summary(mastery_summary)
 
-    total_picks = float(len(parts_df))
-    approx_matches = int(parts_df["match_id"].nunique())
+    total_picks = float(parts_df["games"].sum())
+    approx_matches = int(bundle["total_matches"])
 
-    grouped = (
-        parts_df.groupby("champion_id", as_index=False)
-        .agg(
-            games=("win", "count"),
-            wins=("win", "sum"),
-            kills=("kills", "mean"),
-            deaths=("deaths", "mean"),
-            assists=("assists", "mean"),
-        )
+    work = parts_df.copy()
+    work["_kw"] = work["kills"].astype(float) * work["games"].astype(float)
+    work["_dw"] = work["deaths"].astype(float) * work["games"].astype(float)
+    work["_aw"] = work["assists"].astype(float) * work["games"].astype(float)
+    grouped = work.groupby("champion_id", as_index=False).agg(
+        games=("games", "sum"),
+        wins=("wins", "sum"),
+        kw=("_kw", "sum"),
+        dw=("_dw", "sum"),
+        aw=("_aw", "sum"),
     )
+    grouped["kills"] = grouped["kw"] / grouped["games"].clip(lower=1)
+    grouped["deaths"] = grouped["dw"] / grouped["games"].clip(lower=1)
+    grouped["assists"] = grouped["aw"] / grouped["games"].clip(lower=1)
     role_counts = (
-        parts_df.groupby(["champion_id", "role"], as_index=False)["win"]
-        .count()
-        .sort_values("win", ascending=False)
+        parts_df.groupby(["champion_id", "role"], as_index=False)
+        .agg(games=("games", "sum"))
+        .sort_values("games", ascending=False)
         .drop_duplicates("champion_id")
     )
     primary_role = {int(r["champion_id"]): str(r["role"]) for _, r in role_counts.iterrows()}
@@ -274,14 +281,11 @@ def champion_detail(
     repo = get_repository()
 
     bundle = _get_pair_bundle(repo, f.start_date, f.end_date, f.tier, f.region)
-    parts_all = bundle["parts_all"]
-    if parts_all.empty:
+    parts_summary = bundle["parts_summary"]
+    if parts_summary.empty:
         raise HTTPException(status_code=404, detail="No data found for champion with current filters")
 
-    parts_champ = parts_all[parts_all["champion_id"] == champion_id]
-    role_filter = f.role or "ALL"
-    if role_filter != "ALL":
-        parts_champ = parts_champ[parts_champ["role"].str.upper() == role_filter.upper()]
+    parts_champ = repo.fetch_participants(f, champion_id=champion_id)
     if parts_champ.empty:
         raise HTTPException(status_code=404, detail="No data found for champion with current filters")
 
@@ -308,7 +312,8 @@ def champion_detail(
     meta = ddragon.get_champion(champion_id)
     n_games = int(len(parts_champ))
     wr = round(float(parts_champ["win"].astype(float).mean()) * 100.0, 2)
-    pick_rate = round(n_games / max(1.0, len(parts_all) / 10.0) * 100.0, 2)
+    total_all_picks = float(parts_summary["games"].sum())
+    pick_rate = round(n_games / max(1.0, total_all_picks / 10.0) * 100.0, 2)
     primary_role = str(parts_champ["role"].mode().iloc[0]) if not parts_champ.empty else "MID"
 
     return {
@@ -357,7 +362,7 @@ def matchup_detail(
     f = _filters(start_date, end_date, tier, region, "ALL")
 
     bundle = _get_pair_bundle(repo, start_date, end_date, tier, region)
-    parts_all = bundle["parts_all"]
+    parts_all = bundle["parts_summary"]
     pair_all = bundle["pair_all"]
     pair_counter = pair_all[pair_all["relation"] == "counter"] if not pair_all.empty else pair_all
     counters_df = compute_regularized_pairs(pair_counter, parts_all, "counter", min_games=1, same_role_only=False)

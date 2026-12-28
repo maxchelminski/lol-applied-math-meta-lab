@@ -88,3 +88,27 @@ def compute_all_mastery_deltas(participants_df: pd.DataFrame) -> dict[int, float
         curve = compute_mastery_curve(grp)
         out[int(cid)] = curve["mastery_delta"]
     return out
+
+
+def compute_all_mastery_deltas_from_summary(summary_df: pd.DataFrame) -> dict[int, float | None]:
+    """Compute mastery_delta per champion from SQL-aggregated (champion_id, bucket, games, wins)."""
+    if summary_df.empty:
+        return {}
+    order = {lbl: idx for idx, (lbl, _, _) in enumerate([*POINTS_BUCKETS, *GAMES_BUCKETS])}
+    out: dict[int, float | None] = {}
+    for cid, grp in summary_df.groupby("champion_id"):
+        total = float(grp["games"].sum())
+        base_wr = float(grp["wins"].sum()) / max(1.0, total)
+        valid = []
+        for _, r in grp.iterrows():
+            n = int(r["games"])
+            if n >= MIN_BUCKET_GAMES:
+                lbl = str(r["bucket"])
+                wr = (float(r["wins"]) + EB_PRIOR * base_wr) / (n + EB_PRIOR) * 100.0
+                valid.append((order.get(lbl, 99), lbl, wr))
+        valid.sort(key=lambda x: x[0])
+        if len(valid) >= 2 and valid[0][1] != valid[-1][1]:
+            out[int(cid)] = round(float(valid[-1][2] - valid[0][2]), 2)
+        else:
+            out[int(cid)] = None
+    return out

@@ -39,10 +39,14 @@ def _participant_maps(
 ) -> tuple[dict[int, int], dict[int, float], dict[int, str], dict[int, set[str]]]:
     if participants_df.empty:
         return {}, {}, {}, {}
-    pg = participants_df.groupby("champion_id", as_index=False).agg(games=("win", "count"), wins=("win", "sum"))
+    if "games" in participants_df.columns and "wins" in participants_df.columns:
+        pg = participants_df.groupby("champion_id", as_index=False).agg(games=("games", "sum"), wins=("wins", "sum"))
+        rm = participants_df.groupby(["champion_id", "role"], as_index=False).agg(rg=("games", "sum"))
+    else:
+        pg = participants_df.groupby("champion_id", as_index=False).agg(games=("win", "count"), wins=("win", "sum"))
+        rm = participants_df.groupby(["champion_id", "role"], as_index=False)["win"].count().rename(columns={"win": "rg"})
     games_map = {int(r["champion_id"]): int(r["games"]) for _, r in pg.iterrows()}
     wr_map = {int(r["champion_id"]): round(float(r["wins"]) / max(1, int(r["games"])) * 100.0, 2) for _, r in pg.iterrows()}
-    rm = participants_df.groupby(["champion_id", "role"], as_index=False)["win"].count().rename(columns={"win": "rg"})
     rm_sorted = rm.sort_values("rg", ascending=False)
     role_map = {int(r["champion_id"]): str(r["role"]) for _, r in rm_sorted.drop_duplicates("champion_id").iterrows()}
     flex_roles: dict[int, set[str]] = {}
@@ -75,8 +79,8 @@ def _compute_embedding(
     n = raw_vals.shape[0]
     adj_knn = _build_positive_knn_adjacency(raw_vals, k_neighbors)
     deg = np.sum(adj_knn, axis=1)
-    with np.errstate(divide="ignore"):
-        d_inv_sqrt = np.where(deg > 0, np.power(deg, -0.5), 0.0)
+    safe_deg = np.where(deg > 0, deg, 1.0)
+    d_inv_sqrt = np.where(deg > 0, np.power(safe_deg, -0.5), 0.0)
     d_inv = np.diag(d_inv_sqrt)
     l_sym = np.eye(n) - d_inv @ adj_knn @ d_inv
     evals, evecs = eigh(l_sym)

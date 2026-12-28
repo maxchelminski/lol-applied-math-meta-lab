@@ -84,6 +84,7 @@ class AnalyticsRepository(ABC):
     """Shared SQL query implementation; subclasses supply dialect wiring only."""
 
     _win_expr: str = "CAST(p.win AS INTEGER)"
+    _win_col_expr: str = "CAST(win AS INTEGER)"
 
     @abstractmethod
     def _table(self, name: str) -> str: ...
@@ -132,6 +133,49 @@ class AnalyticsRepository(ABC):
     def fetch_participants(self, filters: QueryFilters, champion_id: int | None = None) -> pd.DataFrame:
         where, params = self._add_champ_filter(*self._where_clause(filters), "champion_id", champion_id)
         return self._run_query(f"SELECT * FROM {self._table('participants')} WHERE {where}", params)  # noqa: S608 - parameterized where clause
+
+    def fetch_participant_summary(self, filters: QueryFilters) -> pd.DataFrame:
+        where, params = self._where_clause(filters)
+        sql = (
+            f"SELECT champion_id, role, COUNT(*) AS games, SUM({self._win_col_expr}) AS wins, "  # noqa: S608 - parameterized where clause
+            "AVG(kills) AS kills, AVG(deaths) AS deaths, AVG(assists) AS assists "
+            f"FROM {self._table('participants')} WHERE {where} GROUP BY champion_id, role"
+        )
+        return self._run_query(sql, params)
+
+    def fetch_match_count(self, filters: QueryFilters) -> int:
+        where, params = self._where_clause(filters)
+        df = self._run_query(f"SELECT COUNT(DISTINCT match_id) AS cnt FROM {self._table('participants')} WHERE {where}", params)  # noqa: S608 - parameterized where clause
+        return int(df.iloc[0]["cnt"]) if len(df) and pd.notna(df.iloc[0]["cnt"]) else 0
+
+    def fetch_scaling_summary(self, filters: QueryFilters) -> pd.DataFrame:
+        where, params = self._where_clause(filters)
+        sql = (
+            "SELECT champion_id, minute, COUNT(*) AS games, AVG(delta_wp_per_min) AS val_mean "  # noqa: S608 - parameterized where clause
+            f"FROM {self._table('scaling_minute_scored')} WHERE {where} AND delta_wp_per_min != 0 "
+            "GROUP BY champion_id, minute"
+        )
+        return self._run_query(sql, params)
+
+    def fetch_mastery_summary(self, filters: QueryFilters) -> pd.DataFrame:
+        where, params = self._where_clause(filters)
+        sql = (
+            "SELECT champion_id, "  # noqa: S608 - parameterized where clause
+            "CASE WHEN mastery_points > 0 THEN "
+            "CASE WHEN mastery_points < 5000 THEN '<5k' "
+            "WHEN mastery_points < 25000 THEN '5k–25k' "
+            "WHEN mastery_points < 100000 THEN '25k–100k' "
+            "ELSE '100k+' END "
+            "ELSE "
+            "CASE WHEN champ_games_played <= 5 THEN '1–5' "
+            "WHEN champ_games_played <= 20 THEN '6–20' "
+            "WHEN champ_games_played <= 50 THEN '21–50' "
+            "WHEN champ_games_played <= 150 THEN '51–150' "
+            "ELSE '150+' END "
+            f"END AS bucket, COUNT(*) AS games, SUM({self._win_col_expr}) AS wins "
+            f"FROM {self._table('participants')} WHERE {where} GROUP BY champion_id, bucket"
+        )
+        return self._run_query(sql, params)
 
     def fetch_item_events(
         self,
@@ -259,6 +303,7 @@ class DuckDBRepository(AnalyticsRepository):
 
 class BigQueryRepository(AnalyticsRepository):
     _win_expr = "IF(p.win, 1, 0)"
+    _win_col_expr = "IF(win, 1, 0)"
 
     def __init__(self, project_id: str, dataset: str) -> None:
         from google.cloud import bigquery

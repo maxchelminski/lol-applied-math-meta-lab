@@ -214,12 +214,15 @@ def compute_all_scaling_archetypes(scaling_df: pd.DataFrame, eb_prior: float = 8
     """Consistent smoothed shape, robust slope, and sparkline array per champion_id."""
     if scaling_df.empty:
         return {}
-    valid = scaling_df[scaling_df["delta_wp_per_min"] != 0.0]
-    src = valid if not valid.empty else scaling_df
-    g = src.groupby(["champion_id", "minute"], as_index=False).agg(
-        games=("delta_wp_per_min", "count"),
-        val_mean=("delta_wp_per_min", "mean"),
-    )
+    if "games" in scaling_df.columns and "val_mean" in scaling_df.columns:
+        g = scaling_df.copy()
+    else:
+        valid = scaling_df[scaling_df["delta_wp_per_min"] != 0.0]
+        src = valid if not valid.empty else scaling_df
+        g = src.groupby(["champion_id", "minute"], as_index=False).agg(
+            games=("delta_wp_per_min", "count"),
+            val_mean=("delta_wp_per_min", "mean"),
+        )
     g["val_shrunk"] = (g["games"] / (g["games"] + eb_prior)) * g["val_mean"] * 100.0
     out: dict[int, dict[str, Any]] = {}
     for cid, grp in g.groupby("champion_id"):
