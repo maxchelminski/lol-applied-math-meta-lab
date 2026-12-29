@@ -266,16 +266,17 @@ class AnalyticsRepository(ABC):
             where += f" AND relation = {self._placeholder('relation')}"
             params.append(self._param("relation", "STRING", relation))
         where, params = self._add_champ_filter(where, params, "champ_a", champion_id)
-        having = ""
-        if min_games > 1:
-            having = f" HAVING SUM(games) >= {self._placeholder('min_games')}"
-            params.append(self._param("min_games", "INT64", min_games))
-        sql = (
+        base_sql = (
             "SELECT champ_a, role_a, champ_b, role_b, relation, "  # noqa: S608 - parameterized where clause
             "SUM(games) AS games, SUM(wins) AS wins "
             f"FROM {self._table('pair_stats_daily')} WHERE {where} "
-            f"GROUP BY champ_a, role_a, champ_b, role_b, relation{having}"
+            "GROUP BY champ_a, role_a, champ_b, role_b, relation"
         )
+        if min_games > 1:
+            params.append(self._param("min_games", "INT64", min_games))
+            sql = f"SELECT * FROM ({base_sql}) AS agg WHERE agg.games >= {self._placeholder('min_games')}"  # noqa: S608 - static subquery wrapper
+        else:
+            sql = base_sql
         return self._run_query(sql, params)
 
     def fetch_match_durations(self, filters: QueryFilters, champion_id: int | None = None) -> pd.DataFrame:
