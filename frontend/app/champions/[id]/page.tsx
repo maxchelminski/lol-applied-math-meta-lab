@@ -189,7 +189,7 @@ function PowerCurveCard({
   showRawScaling: boolean;
   setShowRawScaling: (fn: (v: boolean) => boolean) => void;
 }) {
-  const [xAxisMode, setXAxisMode] = useState<"minute" | "level">("minute");
+  const [xAxisMode, setXAxisMode] = useState<"minute" | "level">("level");
   const hasLevels = (data.scaling.level_points?.length ?? 0) >= 3;
   const { rows, label, isLevel } = buildPowerCurveConfig(data, xAxisMode, showRawScaling);
   const strokeColor = showRawScaling ? "#818cf8" : "#34d399";
@@ -266,18 +266,7 @@ function PowerCurveCard({
   );
 }
 
-function RoleSensitivityCard({
-  data,
-  roleSpreadData,
-  rightTab,
-  setRightTab,
-}: {
-  data: ChampionDetailResponse;
-  roleSpreadData: { role: string; sigma: number }[];
-  rightTab: "spread" | "mastery";
-  setRightTab: (t: "spread" | "mastery") => void;
-}) {
-  const isSpread = rightTab === "spread";
+function MasteryCurveCard({ data }: { data: ChampionDetailResponse }) {
   const m = data.mastery;
   const masterySub =
     m.floor_wr !== null && m.ceiling_wr !== null && m.mastery_delta !== null
@@ -285,50 +274,20 @@ function RoleSensitivityCard({
       : "More games needed to measure mastery gain";
   return (
     <section className="surface-card p-6">
-      <div className="flex items-start justify-between gap-3 mb-4">
-        <div>
-          <h2 className="text-[15px] font-semibold text-white">
-            {isSpread ? "Which Enemy Roles Swing Games Most" : "Win Rate by Mastery / Experience"}
-          </h2>
-          <p className="text-xs text-zinc-500 mt-0.5">
-            {isSpread ? "Bigger bar = that enemy role creates tougher counters" : masterySub}
-          </p>
-        </div>
-        <div className="inline-flex rounded-lg bg-[#07090e] ring-1 ring-white/[0.08] p-0.5 text-xs shrink-0">
-          {(["spread", "mastery"] as const).map((tab) => (
-            <button
-              key={tab}
-              type="button"
-              onClick={() => setRightTab(tab)}
-              className={`px-2.5 py-1 rounded-md transition-all cursor-pointer ${
-                rightTab === tab ? "bg-[#141824] text-white" : "text-zinc-400 hover:text-zinc-200"
-              }`}
-            >
-              {tab === "spread" ? "By Role" : "Mastery"}
-            </button>
-          ))}
-        </div>
+      <div className="mb-4">
+        <h2 className="text-[15px] font-semibold text-white">Win Rate by Mastery / Experience</h2>
+        <p className="text-xs text-zinc-500 mt-0.5">{masterySub}</p>
       </div>
       <div className="h-[260px] w-full">
         <ResponsiveContainer width="100%" height={260}>
-          {isSpread ? (
-            <BarChart data={roleSpreadData} margin={{ top: 10, right: 12, left: -12, bottom: 0 }}>
-              <CartesianGrid strokeDasharray="3 3" stroke="rgba(255,255,255,0.05)" />
-              <XAxis dataKey="role" stroke="#71717a" fontSize={11} />
-              <YAxis stroke="#71717a" fontSize={11} tickFormatter={(v) => `${v}%`} domain={[0, (dataMax: number) => Math.max(0.5, Math.ceil(dataMax * 1.25 * 2) / 2)]} />
-              <Tooltip contentStyle={{ backgroundColor: "#141824", border: "1px solid rgba(255,255,255,0.1)", borderRadius: 10, fontSize: 12 }} />
-              <Bar dataKey="sigma" name="True Spread σ (%)" fill="#818cf8" radius={[6, 6, 0, 0]} />
-            </BarChart>
-          ) : (
-            <BarChart data={data.mastery.buckets} margin={{ top: 10, right: 12, left: -12, bottom: 0 }}>
-              <CartesianGrid strokeDasharray="3 3" stroke="rgba(255,255,255,0.05)" />
-              <XAxis dataKey="bucket" stroke="#71717a" fontSize={11} />
-              <YAxis domain={[40, 62]} stroke="#71717a" fontSize={11} tickFormatter={(v) => `${v}%`} />
-              <Tooltip contentStyle={{ backgroundColor: "#141824", border: "1px solid rgba(255,255,255,0.1)", borderRadius: 10, fontSize: 12 }} />
-              <ReferenceLine y={50} stroke="rgba(255,255,255,0.22)" />
-              <Bar dataKey="win_rate" name="Win Rate %" fill="#a78bfa" radius={[6, 6, 0, 0]} />
-            </BarChart>
-          )}
+          <BarChart data={m.buckets} margin={{ top: 10, right: 12, left: -12, bottom: 0 }}>
+            <CartesianGrid strokeDasharray="3 3" stroke="rgba(255,255,255,0.05)" />
+            <XAxis dataKey="bucket" stroke="#71717a" fontSize={11} />
+            <YAxis domain={[40, 62]} stroke="#71717a" fontSize={11} tickFormatter={(v) => `${v}%`} />
+            <Tooltip contentStyle={{ backgroundColor: "#141824", border: "1px solid rgba(255,255,255,0.1)", borderRadius: 10, fontSize: 12 }} />
+            <ReferenceLine y={50} stroke="rgba(255,255,255,0.22)" />
+            <Bar dataKey="win_rate" name="Win Rate %" fill="#a78bfa" radius={[6, 6, 0, 0]} />
+          </BarChart>
         </ResponsiveContainer>
       </div>
     </section>
@@ -567,7 +526,6 @@ export default function ChampionDetailPage() {
     [selectionState, champId]
   );
   const [showRawScaling, setShowRawScaling] = useState(false);
-  const [rightTab, setRightTab] = useState<"spread" | "mastery">("spread");
 
   const filterParams = {
     start_date: filters.startDate,
@@ -593,11 +551,6 @@ export default function ChampionDetailPage() {
     setSelectionState((prev) => toggleSlotSelection(prev, champId, slotIndex, itemId));
 
   const handleClearSelected = () => setSelectionState({ champId, items: {} });
-
-  const roleSpreadData = Object.entries(data?.champion.role_spreads ?? {}).map(([role, sigma]) => ({
-    role: role === "SUPPORT" ? "SUP" : role === "JUNGLE" ? "JNG" : role,
-    sigma,
-  }));
 
   return (
     <div className="min-h-screen bg-[#07090e]">
@@ -656,12 +609,7 @@ export default function ChampionDetailPage() {
                 setShowRawScaling={setShowRawScaling}
               />
 
-              <RoleSensitivityCard
-                data={data}
-                roleSpreadData={roleSpreadData}
-                rightTab={rightTab}
-                setRightTab={setRightTab}
-              />
+              <MasteryCurveCard data={data} />
             </div>
 
             {/* 3-Column Matchups & Synergies */}

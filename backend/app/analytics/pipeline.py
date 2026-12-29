@@ -9,6 +9,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import gc
 import logging
 
 from app.analytics.scaling import train_and_score_scaling
@@ -28,6 +29,8 @@ def run_training_pipeline() -> None:
     items_df = repo.fetch_item_events(empty_filters)
     if not items_df.empty:
         scored_items = train_and_score_item_wpa(items_df)
+        del items_df
+        gc.collect()
         repo.replace_table("item_events_scored", scored_items)
         logger.info(
             "Scored %d item events (WPA mean=%.4f, std=%.4f)",
@@ -35,6 +38,8 @@ def run_training_pipeline() -> None:
             scored_items["wpa"].mean(),
             scored_items["wpa"].std(),
         )
+        del scored_items
+        gc.collect()
     else:
         logger.warning("item_events_scored is empty; skipping WPA training.")
 
@@ -42,6 +47,8 @@ def run_training_pipeline() -> None:
     scaling_df = repo.fetch_scaling_minutes(empty_filters)
     if not scaling_df.empty:
         scored_scaling = train_and_score_scaling(scaling_df)
+        del scaling_df
+        gc.collect()
         repo.replace_table("scaling_minute_scored", scored_scaling)
         logger.info(
             "Scored %d scaling rows (residual mean=%.4f, std=%.4f)",
@@ -49,6 +56,8 @@ def run_training_pipeline() -> None:
             scored_scaling["causal_power_residual"].mean(),
             scored_scaling["causal_power_residual"].std(),
         )
+        del scored_scaling
+        gc.collect()
     else:
         logger.warning("scaling_minute_scored is empty; skipping scaling training.")
 
