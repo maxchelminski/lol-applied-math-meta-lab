@@ -34,6 +34,33 @@ function shapeBadge(shape: string): string {
   }
 }
 
+function ThresholdInput({
+  label,
+  value,
+  onChange,
+  title,
+}: {
+  label: string;
+  value: string;
+  onChange: (v: string) => void;
+  title: string;
+}) {
+  return (
+    <label title={title} className="flex flex-col gap-1">
+      <span className="text-[10px] font-medium uppercase tracking-wider text-zinc-500 whitespace-nowrap">
+        {label}
+      </span>
+      <input
+        type="text"
+        inputMode="decimal"
+        value={value}
+        onChange={(e) => onChange(e.target.value.replace(/[^0-9.]/g, ""))}
+        className="w-16 rounded-lg bg-[#0e1118] border border-white/[0.07] px-2.5 py-1.5 text-center font-mono text-xs tabular-nums text-zinc-100 outline-none focus:border-emerald-400/50 focus:ring-2 focus:ring-emerald-400/10 transition-all"
+      />
+    </label>
+  );
+}
+
 type MetaPayload = { champions: ChampionMetaRow[]; total_matches_sampled: number };
 
 export default function MetaPage() {
@@ -50,6 +77,9 @@ export default function MetaPage() {
     state: { status: "loading" },
   });
   const [search, setSearch] = useState("");
+  const [minLanePct, setMinLanePct] = useState("5");
+  const [minGames, setMinGames] = useState("20");
+  const [minPickPct, setMinPickPct] = useState("0");
   const [sortKey, setSortKey] = useState<SortKey>("win_rate");
   const [sortDir, setSortDir] = useState<"asc" | "desc">("desc");
 
@@ -72,16 +102,26 @@ export default function MetaPage() {
   const totalMatches = req.state.status === "ready" ? req.state.data.total_matches_sampled : 0;
 
   const filtered = useMemo(() => {
-    const q = search.trim().toLowerCase();
-    const list = q
-      ? rows.filter((r) => r.name.toLowerCase().includes(q) || r.role.toLowerCase().includes(q))
-      : rows;
+    const term = search.trim().toLowerCase();
+    const minLane = Number(minLanePct) || 0;
+    const minG = Number(minGames) || 0;
+    const minPick = Number(minPickPct) || 0;
+    const list = rows.filter((r) => {
+      if ((r.role_share ?? 100) < minLane || r.games < minG || r.pick_rate < minPick) return false;
+      return !term || r.name.toLowerCase().includes(term) || r.role.toLowerCase().includes(term);
+    });
     return [...list].sort((a, b) => {
       const av = a[sortKey] ?? (sortDir === "desc" ? -Infinity : Infinity);
       const bv = b[sortKey] ?? (sortDir === "desc" ? -Infinity : Infinity);
       return sortDir === "desc" ? bv - av : av - bv;
     });
-  }, [rows, search, sortKey, sortDir]);
+  }, [rows, search, minLanePct, minGames, minPickPct, sortKey, sortDir]);
+
+  const resetThresholds = () => {
+    setMinLanePct("0");
+    setMinGames("0");
+    setMinPickPct("0");
+  };
 
   const toggleSort = (key: SortKey) => {
     if (sortKey === key) setSortDir((d) => (d === "desc" ? "asc" : "desc"));
@@ -123,14 +163,37 @@ export default function MetaPage() {
             </p>
           </div>
 
-          <div className="relative w-full sm:w-80">
-            <Search className="w-4 h-4 text-zinc-500 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-            <input
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-              placeholder="Filter champion or role…"
-              className="w-full rounded-xl bg-[#0e1118] border border-white/[0.07] pl-10 pr-4 py-2 text-[13px] text-zinc-100 placeholder-zinc-500 outline-none focus:border-emerald-400/50 focus:ring-2 focus:ring-emerald-400/10 transition-all"
-            />
+          <div className="flex flex-wrap items-end gap-3">
+            <div className="flex items-end gap-2">
+              <ThresholdInput
+                label="Min Lane %"
+                value={minLanePct}
+                onChange={setMinLanePct}
+                title="Minimum % of a champion's games played in this lane"
+              />
+              <ThresholdInput
+                label="Min Games"
+                value={minGames}
+                onChange={setMinGames}
+                title="Minimum number of games in the selected filter"
+              />
+              <ThresholdInput
+                label="Min Pick %"
+                value={minPickPct}
+                onChange={setMinPickPct}
+                title="Minimum overall pick rate %"
+              />
+            </div>
+
+            <div className="relative w-full sm:w-64">
+              <Search className="w-4 h-4 text-zinc-500 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                placeholder="Filter champion or role…"
+                className="w-full rounded-xl bg-[#0e1118] border border-white/[0.07] pl-10 pr-4 py-1.5 text-[13px] text-zinc-100 placeholder-zinc-500 outline-none focus:border-emerald-400/50 focus:ring-2 focus:ring-emerald-400/10 transition-all"
+              />
+            </div>
           </div>
         </div>
 
@@ -187,7 +250,18 @@ export default function MetaPage() {
               ) : filtered.length === 0 ? (
                 <tr>
                   <td colSpan={10} className="py-20 text-center text-zinc-500 text-sm">
-                    No champions match your filters.
+                    <div className="flex flex-col items-center gap-3">
+                      <span>No champions match your filters.</span>
+                      {rows.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={resetThresholds}
+                          className="rounded-lg bg-white/[0.06] px-3 py-1.5 text-xs font-medium text-zinc-200 ring-1 ring-white/[0.1] hover:bg-white/[0.1] transition-colors cursor-pointer"
+                        >
+                          Reset thresholds
+                        </button>
+                      )}
+                    </div>
                   </td>
                 </tr>
               ) : (
