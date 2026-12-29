@@ -91,12 +91,17 @@ def compute_all_mastery_deltas(participants_df: pd.DataFrame) -> dict[int, float
 
 
 def compute_all_mastery_deltas_from_summary(summary_df: pd.DataFrame) -> dict[int, float | None]:
-    """Compute mastery_delta per champion from SQL-aggregated (champion_id, bucket, games, wins)."""
+    """Compute mastery_delta per champion from SQL-aggregated (champion_id, [role,] bucket, games, wins)."""
     if summary_df.empty:
         return {}
+    df = (
+        summary_df.groupby(["champion_id", "bucket"], as_index=False).agg(games=("games", "sum"), wins=("wins", "sum"))
+        if "role" in summary_df.columns
+        else summary_df
+    )
     order = {lbl: idx for idx, (lbl, _, _) in enumerate([*POINTS_BUCKETS, *GAMES_BUCKETS])}
     out: dict[int, float | None] = {}
-    for cid, grp in summary_df.groupby("champion_id"):
+    for cid, grp in df.groupby("champion_id"):
         total = float(grp["games"].sum())
         base_wr = float(grp["wins"].sum()) / max(1.0, total)
         valid = []

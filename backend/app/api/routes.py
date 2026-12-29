@@ -14,7 +14,7 @@ from app.analytics.interactions import (
     format_champion_pairs,
 )
 from app.analytics.mastery import compute_all_mastery_deltas_from_summary, compute_mastery_curve
-from app.analytics.scaling import compute_all_scaling_archetypes, compute_scaling_curve
+from app.analytics.scaling import compute_all_scaling_archetypes, compute_scaling_curve_from_aggs
 from app.analytics.spectral import compute_spectral_topology, recommend_draft_picks
 from app.analytics.wpa import aggregate_item_slots, aggregate_item_slots_conditioned, aggregate_rune_wpa
 from app.api.auth import require_auth
@@ -89,11 +89,17 @@ def _get_pair_bundle(
     if cached is not None:
         return cast(dict[str, Any], cached)
     f_all = _filters(start_date, end_date, tier, region, "ALL")
-    with ThreadPoolExecutor(max_workers=3) as pool:
+    with ThreadPoolExecutor(max_workers=5) as pool:
         f_parts = pool.submit(repo.fetch_participant_summary, f_all)
         f_count = pool.submit(repo.fetch_match_count, f_all)
         f_pairs = pool.submit(repo.fetch_pair_stats, f_all)
-        parts_summary, match_count, pair_all = f_parts.result(), f_count.result(), f_pairs.result()
+        f_scaling = pool.submit(repo.fetch_scaling_summary, f_all)
+        f_mastery = pool.submit(repo.fetch_mastery_summary, f_all)
+        parts_summary = f_parts.result()
+        match_count = f_count.result()
+        pair_all = f_pairs.result()
+        scaling_summary = f_scaling.result()
+        mastery_summary = f_mastery.result()
     synergy_df = compute_regularized_pairs(pair_all, parts_summary, "synergy", min_games=5)
     counters_all = compute_regularized_pairs(pair_all, parts_summary, "counter", min_games=5, same_role_only=False)
     blind_details = compute_blindability_details(counters_all)
@@ -103,6 +109,8 @@ def _get_pair_bundle(
         "parts_summary": parts_summary,
         "total_matches": match_count,
         "pair_all": pair_all,
+        "scaling_summary": scaling_summary,
+        "mastery_summary": mastery_summary,
         "synergy_df": synergy_df,
         "counters_all": counters_all,
         "blind_details": blind_details,
@@ -202,22 +210,22 @@ def meta_overview(
 
     repo = get_repository()
     f = _filters(start_date, end_date, tier, region, role)
-    with ThreadPoolExecutor(max_workers=3) as pool:
-        f_bundle = pool.submit(_get_pair_bundle, repo, start_date, end_date, tier, region)
-        f_scaling = pool.submit(repo.fetch_scaling_summary, f)
-        f_mastery = pool.submit(repo.fetch_mastery_summary, f)
-        bundle = f_bundle.result()
-        scaling_summary = f_scaling.result()
-        mastery_summary = f_mastery.result()
+    bundle = _get_pair_bundle(repo, start_date, end_date, tier, region)
     parts_all_summary = bundle["parts_summary"]
     if parts_all_summary.empty:
         return {"champions": [], "total_matches_sampled": 0}
 
-    role_filter = f.role or "ALL"
+    role_filter = (f.role or "ALL").upper()
     if role_filter == "ALL":
         parts_df = parts_all_summary
+        scaling_summary = bundle["scaling_summary"]
+        mastery_summary = bundle["mastery_summary"]
     else:
-        parts_df = parts_all_summary[parts_all_summary["role"].str.upper() == role_filter.upper()]
+        parts_df = parts_all_summary[parts_all_summary["role"].str.upper() == role_filter]
+        sc_all = bundle["scaling_summary"]
+        scaling_summary = sc_all[sc_all["role"].str.upper() == role_filter] if not sc_all.empty and "role" in sc_all.columns else sc_all
+        ms_all = bundle["mastery_summary"]
+        mastery_summary = ms_all[ms_all["role"].str.upper() == role_filter] if not ms_all.empty and "role" in ms_all.columns else ms_all
     if parts_df.empty:
         return {"champions": [], "total_matches_sampled": 0}
 
@@ -332,17 +340,19 @@ def champion_detail(
         return cast(dict[str, Any], cached_detail)
 
     repo = get_repository()
-    with ThreadPoolExecutor(max_workers=5) as pool:
+    with ThreadPoolExecutor(max_workers=6) as pool:
         f_bundle = pool.submit(_get_pair_bundle, repo, f.start_date, f.end_date, f.tier, f.region)
         f_parts = pool.submit(repo.fetch_participants, f, champion_id)
         f_items = pool.submit(_get_champion_items, repo, champion_id, f, ctx)
-        f_scaling = pool.submit(repo.fetch_scaling_minutes, f, champion_id)
-        f_durations = pool.submit(repo.fetch_match_durations, f, champion_id)
+        f_sc_min = pool.submit(repo.fetch_scaling_minute_agg, f, champion_id)
+        f_sc_lvl = pool.submit(repo.fetch_scaling_level_agg, f, champion_id)
+        f_dur = pool.submit(repo.fetch_match_duration_agg, f, champion_id)
         bundle = f_bundle.result()
         parts_champ = f_parts.result()
         items_champ = f_items.result()
-        scaling_champ = f_scaling.result()
-        durations_champ = f_durations.result()
+        min_agg = f_sc_min.result()
+        lvl_agg = f_sc_lvl.result()
+        dur_agg = f_dur.result()
 
     parts_summary = bundle["parts_summary"]
     if parts_summary.empty or parts_champ.empty:
@@ -362,7 +372,7 @@ def champion_detail(
 
     item_slots = aggregate_item_slots(items_champ, min_games=min_games, min_pick_share=0.025)
     runes = aggregate_rune_wpa(parts_champ, min_games=max(5, min_games // 2))
-    scaling = compute_scaling_curve(scaling_champ, durations_df=durations_champ)
+    scaling = compute_scaling_curve_from_aggs(min_agg, lvl_agg, dur_agg)
     mastery = compute_mastery_curve(parts_champ)
 
     meta = ddragon.get_champion(champion_id)
@@ -420,15 +430,17 @@ def matchup_detail(
     repo = get_repository()
     f = _filters(start_date, end_date, tier, region, "ALL")
 
-    with ThreadPoolExecutor(max_workers=5) as pool:
+    with ThreadPoolExecutor(max_workers=7) as pool:
         f_bundle = pool.submit(_get_pair_bundle, repo, start_date, end_date, tier, region)
-        f_sca = pool.submit(repo.fetch_scaling_minutes, f, champ_a)
-        f_scb = pool.submit(repo.fetch_scaling_minutes, f, champ_b)
+        f_sca_m = pool.submit(repo.fetch_scaling_minute_agg, f, champ_a)
+        f_sca_l = pool.submit(repo.fetch_scaling_level_agg, f, champ_a)
+        f_scb_m = pool.submit(repo.fetch_scaling_minute_agg, f, champ_b)
+        f_scb_l = pool.submit(repo.fetch_scaling_level_agg, f, champ_b)
         f_items = pool.submit(repo.fetch_matchup_item_events, f, champ_a, champ_b)
         f_tier = pool.submit(repo.fetch_matchup_tier_breakdown, f, champ_a, champ_b)
         bundle = f_bundle.result()
-        scaling_a_df = f_sca.result()
-        scaling_b_df = f_scb.result()
+        sca_m, sca_l = f_sca_m.result(), f_sca_l.result()
+        scb_m, scb_l = f_scb_m.result(), f_scb_l.result()
         matchup_items = f_items.result()
         tier_df = f_tier.result()
 
@@ -456,8 +468,8 @@ def matchup_detail(
     else:
         summary = {"games": 0, "win_rate": 50.0, "expected_wr": 50.0, "raw_delta": 0.0, "shrunk_delta": 0.0}
 
-    scaling_a = compute_scaling_curve(scaling_a_df)
-    scaling_b = compute_scaling_curve(scaling_b_df)
+    scaling_a = compute_scaling_curve_from_aggs(sca_m, sca_l)
+    scaling_b = compute_scaling_curve_from_aggs(scb_m, scb_l)
 
     item_slots = aggregate_item_slots(matchup_items, min_games=3, min_pick_share=0.05)
 

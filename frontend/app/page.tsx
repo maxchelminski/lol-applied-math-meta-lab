@@ -176,8 +176,8 @@ export default function MetaPage() {
                 {renderSortHeader("Games", "games")}
               </tr>
             </thead>
-            <tbody className="divide-y divide-white/[0.04]">
-              {loading ? (
+            <tbody className={`divide-y divide-white/[0.04] transition-opacity ${loading && rows.length > 0 ? "opacity-60" : "opacity-100"}`}>
+              {rows.length === 0 && loading ? (
                 <tr>
                   <td colSpan={10} className="py-20 text-center text-zinc-500 text-sm">
                     Computing regularized meta metrics…
@@ -198,6 +198,9 @@ export default function MetaPage() {
                     <td className="px-4 py-3">
                       <Link
                         href={`/champions/${c.champion_id}`}
+                        onMouseEnter={() => {
+                          void apiFetch(`/api/v1/champions/${c.champion_id}${q}`).catch(() => {});
+                        }}
                         className="flex items-center gap-3 min-w-[165px]"
                       >
                         {c.icon_url ? (

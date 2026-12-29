@@ -210,12 +210,80 @@ def compute_scaling_curve(
     }
 
 
+def compute_scaling_curve_from_aggs(
+    min_df: pd.DataFrame,
+    lvl_df: pd.DataFrame,
+    dur_df: pd.DataFrame | None = None,
+    eb_prior: float = 80.0,
+) -> dict[str, Any]:
+    """Compute smoothed minute-by-minute and level-by-level ΔWP/min curve from SQL aggregates."""
+    if min_df.empty:
+        return {"archetype": "Flat", "slope": 0.0, "points": [], "level_points": []}
+
+    g = min_df.sort_values("minute")
+    vals = ((g["games"].astype(float) / (g["games"].astype(float) + eb_prior)) * g["val_mean"].astype(float) * 100.0).tolist()
+    smoothed = _smooth_series(vals)
+
+    raw_by_min: dict[int, float] = {}
+    if dur_df is not None and not dur_df.empty:
+        ddf = dur_df.copy()
+        ddf["minute_bucket"] = ddf["minute_bucket"].astype(int).clip(10, 40)
+        rg = ddf.groupby("minute_bucket", as_index=False).agg(games=("games", "sum"), wins=("wins", "sum"))
+        for _, r in rg.iterrows():
+            if int(r["games"]) >= 10:
+                raw_by_min[int(r["minute_bucket"])] = round((float(r["wins"]) / float(r["games"]) - 0.5) * 100.0, 2)
+
+    has_avg_level = "avg_level" in g.columns
+    points: list[dict[str, Any]] = []
+    for i, (_, r) in enumerate(g.iterrows()):
+        m = int(r["minute"])
+        pt: dict[str, Any] = {
+            "minute": m,
+            "power_per_min": smoothed[i],
+            "causal_lift": smoothed[i],
+            "raw_length_delta": raw_by_min.get(m),
+            "games": int(r["games"]),
+        }
+        if has_avg_level and pd.notna(r["avg_level"]):
+            pt["avg_level"] = round(float(r["avg_level"]), 1)
+        points.append(pt)
+
+    level_points: list[dict[str, Any]] = []
+    if not lvl_df.empty and lvl_df["lvl"].nunique() >= 3:
+        ldf = lvl_df.copy()
+        ldf["lvl"] = ldf["lvl"].astype(int).clip(1, 18)
+        ldf["_wval"] = ldf["games"].astype(float) * ldf["val_mean"].astype(float)
+        lg = ldf.groupby("lvl", as_index=False).agg(games=("games", "sum"), wval=("_wval", "sum")).sort_values("lvl")
+        lg = lg[lg["games"] >= 15]
+        if not lg.empty:
+            lg["val_mean"] = lg["wval"] / lg["games"].clip(lower=1)
+            lvals = ((lg["games"].astype(float) / (lg["games"].astype(float) + eb_prior)) * lg["val_mean"] * 100.0).tolist()
+            lsmoothed = _smooth_series(lvals)
+            level_points = [
+                {"level": int(r["lvl"]), "power_per_min": lsmoothed[i], "games": int(r["games"])}
+                for i, (_, r) in enumerate(lg.iterrows())
+            ]
+
+    return {
+        "archetype": classify_curve_shape(points, key="power_per_min"),
+        "slope": _robust_slope(smoothed),
+        "points": points,
+        "level_points": level_points,
+    }
+
+
 def compute_all_scaling_archetypes(scaling_df: pd.DataFrame, eb_prior: float = 80.0) -> dict[int, dict[str, Any]]:
     """Consistent smoothed shape, robust slope, and sparkline array per champion_id."""
     if scaling_df.empty:
         return {}
     if "games" in scaling_df.columns and "val_mean" in scaling_df.columns:
-        g = scaling_df.copy()
+        if "role" in scaling_df.columns:
+            tmp = scaling_df.copy()
+            tmp["_wval"] = tmp["games"].astype(float) * tmp["val_mean"].astype(float)
+            g = tmp.groupby(["champion_id", "minute"], as_index=False).agg(games=("games", "sum"), wval=("_wval", "sum"))
+            g["val_mean"] = g["wval"] / g["games"].clip(lower=1)
+        else:
+            g = scaling_df.copy()
     else:
         valid = scaling_df[scaling_df["delta_wp_per_min"] != 0.0]
         src = valid if not valid.empty else scaling_df

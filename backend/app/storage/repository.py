@@ -106,6 +106,8 @@ class AnalyticsRepository(ABC):
 
     _win_expr: str = "CAST(p.win AS INTEGER)"
     _win_col_expr: str = "CAST(win AS INTEGER)"
+    _float_type: str = "DOUBLE"
+    _int_type: str = "INTEGER"
 
     @abstractmethod
     def _table(self, name: str) -> str: ...
@@ -175,16 +177,51 @@ class AnalyticsRepository(ABC):
     def fetch_scaling_summary(self, filters: QueryFilters) -> pd.DataFrame:
         where, params = self._where_clause(filters)
         sql = (
-            "SELECT champion_id, minute, COUNT(*) AS games, AVG(delta_wp_per_min) AS val_mean "  # noqa: S608 - parameterized where clause
+            "SELECT champion_id, role, minute, COUNT(*) AS games, AVG(delta_wp_per_min) AS val_mean "  # noqa: S608 - parameterized where clause
             f"FROM {self._table('scaling_minute_scored')} WHERE {where} AND delta_wp_per_min != 0 "
-            "GROUP BY champion_id, minute"
+            "GROUP BY champion_id, role, minute"
+        )
+        return self._run_query(sql, params)
+
+    def fetch_scaling_minute_agg(self, filters: QueryFilters, champion_id: int) -> pd.DataFrame:
+        where, params = self._add_champ_filter(*self._where_clause(filters), "champion_id", champion_id)
+        base_sql = (
+            "SELECT minute, COUNT(*) AS games, AVG(delta_wp_per_min) AS val_mean, "  # noqa: S608 - parameterized where clause + static float type
+            f"AVG(CAST(champ_level AS {self._float_type})) AS avg_level "
+            f"FROM {self._table('scaling_minute_scored')} WHERE {where}"
+        )
+        df = self._run_query(f"{base_sql} AND delta_wp_per_min != 0 GROUP BY minute ORDER BY minute", params)
+        if df.empty:
+            df = self._run_query(f"{base_sql} GROUP BY minute ORDER BY minute", params)
+        return df
+
+    def fetch_scaling_level_agg(self, filters: QueryFilters, champion_id: int) -> pd.DataFrame:
+        where, params = self._add_champ_filter(*self._where_clause(filters), "champion_id", champion_id)
+        sql = (
+            f"SELECT CAST(champ_level AS {self._int_type}) AS lvl, COUNT(*) AS games, "  # noqa: S608 - parameterized where clause + static int type
+            "AVG(delta_wp_per_min) AS val_mean "
+            f"FROM {self._table('scaling_minute_scored')} "
+            f"WHERE {where} AND delta_wp_per_min != 0 AND champ_level IS NOT NULL AND champ_level > 0 "
+            "GROUP BY lvl ORDER BY lvl"
+        )
+        return self._run_query(sql, params)
+
+    def fetch_match_duration_agg(self, filters: QueryFilters, champion_id: int) -> pd.DataFrame:
+        where, params = self._add_champ_filter(*self._where_clause(filters, alias="p"), "p.champion_id", champion_id)
+        sql = (
+            f"SELECT CAST(ROUND(m.duration_sec / 300.0) * 5 AS {self._int_type}) AS minute_bucket, "  # noqa: S608 - parameterized where clause + static types
+            f"COUNT(*) AS games, SUM({self._win_expr}) AS wins "
+            f"FROM {self._table('participants')} p "
+            f"JOIN {self._table('matches')} m ON m.match_id = p.match_id "
+            f"WHERE {where} "
+            "GROUP BY minute_bucket"
         )
         return self._run_query(sql, params)
 
     def fetch_mastery_summary(self, filters: QueryFilters) -> pd.DataFrame:
         where, params = self._where_clause(filters)
         sql = (
-            "SELECT champion_id, "  # noqa: S608 - parameterized where clause
+            "SELECT champion_id, role, "  # noqa: S608 - parameterized where clause
             "CASE WHEN mastery_points > 0 THEN "
             "CASE WHEN mastery_points < 5000 THEN '<5k' "
             "WHEN mastery_points < 25000 THEN '5k–25k' "
@@ -197,7 +234,7 @@ class AnalyticsRepository(ABC):
             "WHEN champ_games_played <= 150 THEN '51–150' "
             "ELSE '150+' END "
             f"END AS bucket, COUNT(*) AS games, SUM({self._win_col_expr}) AS wins "
-            f"FROM {self._table('participants')} WHERE {where} GROUP BY champion_id, bucket"
+            f"FROM {self._table('participants')} WHERE {where} GROUP BY champion_id, role, bucket"
         )
         return self._run_query(sql, params)
 
@@ -332,6 +369,8 @@ class DuckDBRepository(AnalyticsRepository):
 class BigQueryRepository(AnalyticsRepository):
     _win_expr = "IF(p.win, 1, 0)"
     _win_col_expr = "IF(win, 1, 0)"
+    _float_type = "FLOAT64"
+    _int_type = "INT64"
 
     def __init__(self, project_id: str, dataset: str) -> None:
         from google.cloud import bigquery

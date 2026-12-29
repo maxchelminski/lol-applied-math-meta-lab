@@ -62,6 +62,7 @@ function diffDays(startIso: string, endIso: string): number {
 }
 
 function formatRangeLabel(startIso: string, endIso: string): string {
+  if (!startIso || !endIso) return "All Dates";
   const s = parseISO(startIso);
   const e = parseISO(endIso);
   const sStr = `${MONTHS_SHORT[s.getMonth()]} ${s.getDate()}`;
@@ -195,17 +196,20 @@ export function DateRangePicker({
   };
 
   const handlePreset = (days: number | null) => {
+    if (days === null) {
+      onChange("", "");
+      setViewDate(maxDate ? parseISO(maxDate) : new Date());
+      setPendingStart(null);
+      setHoveredDate(null);
+      setOpen(false);
+      return;
+    }
     const todayIso = toISO(new Date());
     const end = maxDate && maxDate > todayIso ? parseISO(maxDate) : new Date();
     const start = new Date(end);
-    let sIso: string;
-    if (days === null) {
-      sIso = minDate ?? "2024-01-01";
-    } else {
-      start.setDate(end.getDate() - days);
-      const raw = toISO(start);
-      sIso = minDate && raw < minDate ? minDate : raw;
-    }
+    start.setDate(end.getDate() - days);
+    const raw = toISO(start);
+    const sIso = minDate && raw < minDate ? minDate : raw;
     const eIso = toISO(end);
     onChange(sIso, eIso);
     setViewDate(end);
@@ -244,9 +248,9 @@ export function DateRangePicker({
               Presets
             </span>
             {PRESETS.map((p) => {
-              const allKey = minDate ?? "2024-01-01";
-              const isActive =
-                p.days === null ? startDate === allKey : currentDays === p.days && startDate !== allKey;
+              const allKey = minDate ?? "";
+              const isAll = !startDate || startDate === allKey;
+              const isActive = p.days === null ? isAll : !isAll && currentDays === p.days;
               return (
                 <button
                   key={p.id}

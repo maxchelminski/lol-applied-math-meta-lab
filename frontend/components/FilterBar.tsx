@@ -107,8 +107,8 @@ export function FilterBar({ showRole = true }: FilterBarProps) {
         <div className="flex flex-wrap items-center justify-between gap-2.5 pb-3">
           <div className="flex flex-wrap items-center gap-2">
             <DateRangePicker
-              startDate={filters.startDate}
-              endDate={filters.endDate}
+              startDate={filters.startDate || minDate || ""}
+              endDate={filters.endDate || maxDate || ""}
               minDate={minDate ?? undefined}
               maxDate={maxDate ?? undefined}
               onChange={(startDate, endDate) =>
