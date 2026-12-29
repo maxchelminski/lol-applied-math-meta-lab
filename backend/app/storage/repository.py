@@ -259,17 +259,22 @@ class AnalyticsRepository(ABC):
         filters: QueryFilters,
         relation: str | None = None,
         champion_id: int | None = None,
+        min_games: int = 1,
     ) -> pd.DataFrame:
         where, params = self._where_clause(filters, role_col="role_a")
         if relation:
             where += f" AND relation = {self._placeholder('relation')}"
             params.append(self._param("relation", "STRING", relation))
         where, params = self._add_champ_filter(where, params, "champ_a", champion_id)
+        having = ""
+        if min_games > 1:
+            having = f" HAVING SUM(games) >= {self._placeholder('min_games')}"
+            params.append(self._param("min_games", "INT64", min_games))
         sql = (
             "SELECT champ_a, role_a, champ_b, role_b, relation, "  # noqa: S608 - parameterized where clause
-            "SUM(games) AS games, SUM(wins) AS wins, SUM(elo_sum) AS elo_sum "
+            "SUM(games) AS games, SUM(wins) AS wins "
             f"FROM {self._table('pair_stats_daily')} WHERE {where} "
-            "GROUP BY champ_a, role_a, champ_b, role_b, relation"
+            f"GROUP BY champ_a, role_a, champ_b, role_b, relation{having}"
         )
         return self._run_query(sql, params)
 

@@ -92,7 +92,7 @@ def _get_pair_bundle(
     with ThreadPoolExecutor(max_workers=5) as pool:
         f_parts = pool.submit(repo.fetch_participant_summary, f_all)
         f_count = pool.submit(repo.fetch_match_count, f_all)
-        f_pairs = pool.submit(repo.fetch_pair_stats, f_all)
+        f_pairs = pool.submit(repo.fetch_pair_stats, f_all, None, None, 5)
         f_scaling = pool.submit(repo.fetch_scaling_summary, f_all)
         f_mastery = pool.submit(repo.fetch_mastery_summary, f_all)
         parts_summary = f_parts.result()
