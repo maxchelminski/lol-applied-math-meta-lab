@@ -98,6 +98,25 @@ def test_champion_detail_and_contextual_wpa(client: TestClient) -> None:
     assert "power_per_min" in d["scaling"]["points"][0]
     assert len(d["mastery"]["buckets"]) >= 1
 
+    valid_statuses = {"strong", "weak", "neutral", "low_sample"}
+    runes = d["runes"]
+    assert len(runes["primary_trees"]) == 5
+    assert len(runes["secondary_trees_grid"]) == 5
+    assert len(runes["stat_shard_grid"]) == 3
+    for tree in runes["primary_trees"]:
+        assert tree["status"] in valid_statuses
+        assert len(tree["slots"]) == 4
+        for slot in tree["slots"]:
+            for node in slot:
+                assert node["status"] in valid_statuses
+    for tree in runes["secondary_trees_grid"]:
+        assert tree["status"] in valid_statuses
+        assert len(tree["slots"]) == 3
+    for row in runes["stat_shard_grid"]:
+        assert len(row["items"]) == 3
+        for shard in row["items"]:
+            assert shard["status"] in valid_statuses
+
     # Contextual WPA filter
     r_tank = client.get("/api/v1/champions/266?context=vs_tank")
     assert r_tank.status_code == 200

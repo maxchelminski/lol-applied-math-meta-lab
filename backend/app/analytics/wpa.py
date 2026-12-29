@@ -11,14 +11,15 @@ Implements Jalovaara (2024) Master's Thesis (Aalto University / coachless.gg):
 from __future__ import annotations
 
 import logging
-from typing import Any
+import math
+from typing import Any, Literal
 
 import numpy as np
 import pandas as pd
 from sklearn.ensemble import HistGradientBoostingClassifier
 from sklearn.model_selection import GroupKFold
 
-from app.ddragon import ddragon
+from app.ddragon import STAT_SHARD_GRID, ddragon
 
 logger = logging.getLogger(__name__)
 
@@ -294,44 +295,164 @@ def _agg_rune_column(
     return out
 
 
+RuneStatus = Literal["strong", "weak", "neutral", "low_sample"]
+
+
+def _rune_stat_entry(
+    rune_meta: dict[str, Any],
+    games: int,
+    wins: float,
+    base_wr: float,
+    total: int,
+    min_sig_games: int = 20,
+    eb_prior: float = 40.0,
+) -> dict[str, Any]:
+    pick_share = games / max(1, total)
+    wr = (wins / games) if games > 0 else 0.0
+    wpa_val = (games / (games + eb_prior)) * (wr - base_wr) if games > 0 else 0.0
+    status: RuneStatus
+    if games < min_sig_games or pick_share < 0.015:
+        status = "low_sample"
+    else:
+        se = math.sqrt(max(1e-6, base_wr * (1.0 - base_wr)) / games)
+        z = (wr - base_wr) / se
+        if z >= 1.64 and wpa_val >= 0.005:
+            status = "strong"
+        elif z <= -1.64 and wpa_val <= -0.005:
+            status = "weak"
+        else:
+            status = "neutral"
+    return {
+        "id": int(rune_meta["id"]),
+        "name": str(rune_meta["name"]),
+        "icon_url": str(rune_meta.get("icon_url", "")),
+        "games": int(games),
+        "pick_rate": round(pick_share * 100.0, 1),
+        "win_rate": round(wr * 100.0, 2) if games > 0 else 0.0,
+        "wpa": round(wpa_val * 100.0, 2),
+        "status": status,
+    }
+
+
+def _count_col_stats(df: pd.DataFrame, col: str) -> dict[int, tuple[int, float]]:
+    if col not in df.columns or df.empty:
+        return {}
+    sub = df[df[col].notna() & (df[col].astype(float) > 0)]
+    if sub.empty:
+        return {}
+    g = sub.groupby(col, as_index=False).agg(games=("win", "count"), wins=("win", "sum"))
+    return {int(r[col]): (int(r["games"]), float(r["wins"])) for _, r in g.iterrows()}
+
+
+def _build_primary_trees(
+    participants_df: pd.DataFrame,
+    base_wr: float,
+    total: int,
+    min_sig_games: int,
+    eb_prior: float,
+) -> list[dict[str, Any]]:
+    tree_counts: dict[int, tuple[int, float]] = {}
+    if "keystone_id" in participants_df.columns:
+        work = participants_df[["keystone_id", "win"]].copy()
+        work["_tree_id"] = work["keystone_id"].apply(
+            lambda kid: int(ddragon.get_keystone(int(kid)).get("tree_id", 0)) if pd.notna(kid) and int(kid) > 0 else 0
+        )
+        tree_counts = _count_col_stats(work, "_tree_id")
+    slot_counts = [
+        _count_col_stats(participants_df, col)
+        for col in ("keystone_id", "primary_rune_1", "primary_rune_2", "primary_rune_3")
+    ]
+    out: list[dict[str, Any]] = []
+    for tree in ddragon.rune_trees:
+        tid = int(tree["id"])
+        tg, tw = tree_counts.get(tid, (0, 0.0))
+        tree_entry = _rune_stat_entry(tree, tg, tw, base_wr, total, min_sig_games, eb_prior)
+        slots_out: list[list[dict[str, Any]]] = []
+        for idx, slot_runes in enumerate(tree.get("slots", [])):
+            counts = slot_counts[idx] if idx < len(slot_counts) else {}
+            slots_out.append([
+                _rune_stat_entry(rm, *counts.get(int(rm["id"]), (0, 0.0)), base_wr, total, min_sig_games, eb_prior)
+                for rm in slot_runes
+            ])
+        out.append({**tree_entry, "slots": slots_out})
+    return out
+
+
+def _build_secondary_trees_grid(
+    participants_df: pd.DataFrame,
+    base_wr: float,
+    total: int,
+    min_sig_games: int,
+    eb_prior: float,
+) -> list[dict[str, Any]]:
+    sec_tree_counts = _count_col_stats(participants_df, "secondary_tree_id")
+    has_sec_tree = "secondary_tree_id" in participants_df.columns
+    out: list[dict[str, Any]] = []
+    for tree in ddragon.rune_trees:
+        tid = int(tree["id"])
+        tg, tw = sec_tree_counts.get(tid, (0, 0.0))
+        tree_entry = _rune_stat_entry(tree, tg, tw, base_wr, total, min_sig_games, eb_prior)
+        sub = participants_df[participants_df["secondary_tree_id"] == tid] if has_sec_tree else participants_df.iloc[0:0]
+        c1 = _count_col_stats(sub, "secondary_rune_1")
+        c2 = _count_col_stats(sub, "secondary_rune_2")
+        merged: dict[int, tuple[int, float]] = dict(c1)
+        for rid, (g, w) in c2.items():
+            pg, pw = merged.get(rid, (0, 0.0))
+            merged[rid] = (pg + g, pw + w)
+        minor_slots = [
+            [
+                _rune_stat_entry(rm, *merged.get(int(rm["id"]), (0, 0.0)), base_wr, total, min_sig_games, eb_prior)
+                for rm in slot_runes
+            ]
+            for slot_runes in tree.get("slots", [])[1:]
+        ]
+        out.append({**tree_entry, "slots": minor_slots})
+    return out
+
+
+def _build_stat_shard_grid(
+    participants_df: pd.DataFrame,
+    base_wr: float,
+    total: int,
+    min_sig_games: int,
+    eb_prior: float,
+) -> list[dict[str, Any]]:
+    col_by_label = {"Offense": "stat_offense", "Flex": "stat_flex", "Defense": "stat_defense"}
+    out: list[dict[str, Any]] = []
+    for row in STAT_SHARD_GRID:
+        label = str(row["label"])
+        counts = _count_col_stats(participants_df, col_by_label[label])
+        items = [
+            _rune_stat_entry(rm, *counts.get(int(rm["id"]), (0, 0.0)), base_wr, total, min_sig_games, eb_prior)
+            for rm in row["items"]
+        ]
+        out.append({"label": label, "items": items})
+    return out
+
+
 def aggregate_rune_wpa(
     participants_df: pd.DataFrame,
     min_games: int = 15,
     eb_prior: float = 40.0,
 ) -> dict[str, Any]:
-    """Compute baseline-adjusted delta for keystones, secondary trees, minor runes, and stat shards."""
+    """Compute baseline-adjusted delta for keystones, secondary trees, rune trees, and stat shards."""
     if participants_df.empty:
-        return {"keystones": [], "secondary_trees": [], "primary_minors": [], "secondary_minors": [], "stat_shards": []}
+        return {
+            "keystones": [],
+            "secondary_trees": [],
+            "primary_trees": [],
+            "secondary_trees_grid": [],
+            "stat_shard_grid": [],
+        }
 
     base_wr = float(participants_df["win"].astype(float).mean())
     total = len(participants_df)
-
-    primary_minors = [
-        {"label": f"Row {idx}", "items": _agg_rune_column(participants_df, f"primary_rune_{idx}", "rune", base_wr, total, min_games, eb_prior)}
-        for idx in (1, 2, 3)
-    ]
-    primary_minors = [g for g in primary_minors if g["items"]]
-
-    sec_frames = [
-        participants_df[[c, "win"]].rename(columns={c: "_sec_rune"})
-        for c in ("secondary_rune_1", "secondary_rune_2")
-        if c in participants_df.columns
-    ]
-    secondary_minors: list[dict[str, Any]] = []
-    if sec_frames:
-        sec_df = pd.concat(sec_frames, ignore_index=True)
-        secondary_minors = _agg_rune_column(sec_df, "_sec_rune", "rune", base_wr, total, min_games, eb_prior)
-
-    stat_shards = [
-        {"label": label, "items": _agg_rune_column(participants_df, col, "rune", base_wr, total, min_games, eb_prior)}
-        for label, col in (("Offense", "stat_offense"), ("Flex", "stat_flex"), ("Defense", "stat_defense"))
-    ]
-    stat_shards = [g for g in stat_shards if g["items"]]
+    min_sig_games = max(20, min_games)
 
     return {
         "keystones": _agg_rune_column(participants_df, "keystone_id", "keystone", base_wr, total, min_games, eb_prior),
         "secondary_trees": _agg_rune_column(participants_df, "secondary_tree_id", "tree", base_wr, total, min_games, eb_prior),
-        "primary_minors": primary_minors,
-        "secondary_minors": secondary_minors,
-        "stat_shards": stat_shards,
+        "primary_trees": _build_primary_trees(participants_df, base_wr, total, min_sig_games, eb_prior),
+        "secondary_trees_grid": _build_secondary_trees_grid(participants_df, base_wr, total, min_sig_games, eb_prior),
+        "stat_shard_grid": _build_stat_shard_grid(participants_df, base_wr, total, min_sig_games, eb_prior),
     }

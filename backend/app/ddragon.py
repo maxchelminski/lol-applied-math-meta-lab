@@ -159,6 +159,35 @@ STAT_SHARDS: dict[int, str] = {
     5003: "Magic Resist",
 }
 
+_STAT_MOD_BASE = "https://ddragon.leagueoflegends.com/cdn/img/perk-images/StatMods"
+
+STAT_SHARD_GRID: list[dict[str, Any]] = [
+    {
+        "label": "Offense",
+        "items": [
+            {"id": 5008, "name": "Adaptive Force", "icon_url": f"{_STAT_MOD_BASE}/StatModsAdaptiveForceIcon.png"},
+            {"id": 5005, "name": "Attack Speed", "icon_url": f"{_STAT_MOD_BASE}/StatModsAttackSpeedIcon.png"},
+            {"id": 5007, "name": "Ability Haste", "icon_url": f"{_STAT_MOD_BASE}/StatModsCDRScalingIcon.png"},
+        ],
+    },
+    {
+        "label": "Flex",
+        "items": [
+            {"id": 5008, "name": "Adaptive Force", "icon_url": f"{_STAT_MOD_BASE}/StatModsAdaptiveForceIcon.png"},
+            {"id": 5010, "name": "Move Speed", "icon_url": f"{_STAT_MOD_BASE}/StatModsMovementSpeedIcon.png"},
+            {"id": 5001, "name": "Health Scaling", "icon_url": f"{_STAT_MOD_BASE}/StatModsHealthScalingIcon.png"},
+        ],
+    },
+    {
+        "label": "Defense",
+        "items": [
+            {"id": 5011, "name": "Health", "icon_url": f"{_STAT_MOD_BASE}/StatModsHealthPlusIcon.png"},
+            {"id": 5013, "name": "Tenacity & Slow Resist", "icon_url": f"{_STAT_MOD_BASE}/StatModsTenacityIcon.png"},
+            {"id": 5001, "name": "Health Scaling", "icon_url": f"{_STAT_MOD_BASE}/StatModsHealthScalingIcon.png"},
+        ],
+    },
+]
+
 
 class DDragonClient:
     """Caches Data Dragon version, champions, items, and runes."""
@@ -170,7 +199,24 @@ class DDragonClient:
         self.keystones: dict[int, dict[str, Any]] = dict(FALLBACK_KEYSTONES)
         self.runes: dict[int, dict[str, Any]] = dict(FALLBACK_KEYSTONES)
         self.trees: dict[int, str] = dict(FALLBACK_TREES)
+        self.rune_trees: list[dict[str, Any]] = self._build_fallback_trees()
         self._loaded_remote: bool = False
+
+    def _build_fallback_trees(self) -> list[dict[str, Any]]:
+        by_tree: dict[int, list[dict[str, Any]]] = {tid: [] for tid in FALLBACK_TREES}
+        for ks in FALLBACK_KEYSTONES.values():
+            tid = int(ks["tree_id"])
+            if tid in by_tree:
+                by_tree[tid].append({"id": int(ks["id"]), "name": str(ks["name"]), "icon_url": ""})
+        return [
+            {
+                "id": tid,
+                "name": tname,
+                "icon_url": "",
+                "slots": [by_tree.get(tid, []), [], [], []],
+            }
+            for tid, tname in FALLBACK_TREES.items()
+        ]
 
     def _champ_icon(self, key: str) -> str:
         return f"https://ddragon.leagueoflegends.com/cdn/{self.version}/img/champion/{key}.png"
@@ -256,27 +302,42 @@ class DDragonClient:
         parsed_trees: dict[int, str] = dict(FALLBACK_TREES)
         parsed_keystones: dict[int, dict[str, Any]] = dict(FALLBACK_KEYSTONES)
         parsed_runes: dict[int, dict[str, Any]] = dict(FALLBACK_KEYSTONES)
+        parsed_tree_list: list[dict[str, Any]] = []
         for tree in runes_resp.json():
             tree_id = int(tree["id"])
             tree_name = str(tree["name"])
+            tree_icon = str(tree.get("icon", ""))
             parsed_trees[tree_id] = tree_name
+            tree_slots: list[list[dict[str, Any]]] = []
             for slot_idx, slot in enumerate(tree.get("slots", [])):
+                slot_runes: list[dict[str, Any]] = []
                 for rune in slot.get("runes", []):
                     rid = int(rune["id"])
                     icon_path = str(rune.get("icon", ""))
+                    icon_url = f"https://ddragon.leagueoflegends.com/cdn/img/{icon_path}" if icon_path else ""
                     meta = {
                         "id": rid,
                         "name": str(rune["name"]),
-                        "icon_url": f"https://ddragon.leagueoflegends.com/cdn/img/{icon_path}" if icon_path else "",
+                        "icon_url": icon_url,
                         "tree_id": tree_id,
                         "tree_name": tree_name,
                     }
                     parsed_runes[rid] = meta
+                    slot_runes.append({"id": rid, "name": str(rune["name"]), "icon_url": icon_url})
                     if slot_idx == 0:
                         parsed_keystones[rid] = meta
+                tree_slots.append(slot_runes)
+            parsed_tree_list.append({
+                "id": tree_id,
+                "name": tree_name,
+                "icon_url": f"https://ddragon.leagueoflegends.com/cdn/img/{tree_icon}" if tree_icon else "",
+                "slots": tree_slots,
+            })
         self.trees = parsed_trees
         self.keystones = parsed_keystones
         self.runes = parsed_runes
+        if parsed_tree_list:
+            self.rune_trees = parsed_tree_list
 
     def get_champion(self, champion_id: int) -> dict[str, Any]:
         meta = self.champions.get(champion_id)

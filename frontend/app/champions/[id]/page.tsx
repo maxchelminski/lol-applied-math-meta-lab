@@ -18,6 +18,7 @@ import {
 import { ArrowLeft } from "lucide-react";
 import { FilterBar } from "@/components/FilterBar";
 import { ItemWPATable } from "@/components/ItemWPATable";
+import { RuneTreePanel } from "@/components/RuneTreePanel";
 import { apiFetch, AsyncState, buildQuery, ChampionDetailResponse, ItemSlotRow, PairRow, RoleDistributionRow } from "@/lib/api";
 import { useFilters } from "@/lib/filters";
 import { formatRole, formatScalingLabel } from "@/lib/labels";
@@ -333,62 +334,6 @@ function RoleSensitivityCard({
   );
 }
 
-function RuneRowList({ title, rows }: { title: string; rows: { id: number; name: string; icon_url?: string; pick_rate: number; wpa: number }[] }) {
-  return (
-    <div>
-      <h3 className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400 mb-3">{title}</h3>
-      <div className="space-y-2">
-        {rows.map((r) => (
-          <div key={r.id} className="flex items-center justify-between gap-3 rounded-xl bg-[#07090e] border border-white/[0.07] px-3.5 py-2 text-xs">
-            <span className="flex items-center gap-2 min-w-0">
-              {r.icon_url ? (
-                <img src={r.icon_url} alt={r.name} className="w-5 h-5 rounded-full object-contain bg-white/[0.04] shrink-0" />
-              ) : null}
-              <span className="text-zinc-100 font-medium truncate">{r.name}</span>
-            </span>
-            <div className="flex items-center gap-3 shrink-0 font-mono tabular-nums">
-              <span className={`font-semibold ${deltaColor(r.wpa)}`}>{r.wpa >= 0 ? "+" : ""}{r.wpa.toFixed(2)}%</span>
-              <span className="text-zinc-500 w-11 text-right">{r.pick_rate.toFixed(1)}%</span>
-            </div>
-          </div>
-        ))}
-      </div>
-    </div>
-  );
-}
-
-function RunesSection({ data }: { data: ChampionDetailResponse }) {
-  const primaries = data.runes.primary_minors ?? [];
-  const secondaries = data.runes.secondary_minors ?? [];
-  const shards = data.runes.stat_shards ?? [];
-  const hasMinors = primaries.length > 0 || secondaries.length > 0 || shards.length > 0;
-  return (
-    <section className="surface-card p-6 space-y-5">
-      <div className="pb-4 border-b border-white/[0.07]">
-        <h2 className="text-[15px] font-semibold text-white">Runes &amp; Stat Shards</h2>
-        <p className="text-xs text-zinc-500 mt-0.5">
-          Win-rate difference vs this champion&apos;s baseline across keystones, minor runes, and stat shards.
-        </p>
-      </div>
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-        <RuneRowList title="Keystones" rows={data.runes.keystones} />
-        <RuneRowList title="Secondary Trees" rows={data.runes.secondary_trees} />
-      </div>
-      {hasMinors && (
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-5 pt-4 border-t border-white/[0.06]">
-          {primaries.map((g) => (
-            <RuneRowList key={g.label} title={`Primary ${g.label}`} rows={g.items} />
-          ))}
-          {secondaries.length > 0 && <RuneRowList title="Secondary Minor Runes" rows={secondaries} />}
-          {shards.map((g) => (
-            <RuneRowList key={g.label} title={`Shard · ${g.label}`} rows={g.items} />
-          ))}
-        </div>
-      )}
-    </section>
-  );
-}
-
 function RoleSelectorBar({
   roles,
   activeRole,
@@ -671,8 +616,13 @@ export default function ChampionDetailPage() {
               conditionedMatches={conditionedMatches}
             />
 
-            {(data.runes.keystones.length > 0 || data.runes.secondary_trees.length > 0) && (
-              <RunesSection data={data} />
+            {data.runes.primary_trees.length > 0 && (
+              <RuneTreePanel
+                champId={champId}
+                primaryTrees={data.runes.primary_trees}
+                secondaryTrees={data.runes.secondary_trees_grid}
+                statShardGrid={data.runes.stat_shard_grid}
+              />
             )}
 
             {/* 2-Column Analytical Row */}

@@ -47,6 +47,36 @@ export interface ItemSlotRow {
   items: ItemWPA[];
 }
 
+export type RuneStatus = "strong" | "weak" | "neutral" | "low_sample";
+
+export interface RuneNodeStat {
+  id: number;
+  name: string;
+  icon_url: string;
+  games: number;
+  pick_rate: number;
+  win_rate: number;
+  wpa: number;
+  status: RuneStatus;
+}
+
+export interface RuneTreeGrid {
+  id: number;
+  name: string;
+  icon_url: string;
+  games: number;
+  pick_rate: number;
+  win_rate: number;
+  wpa: number;
+  status: RuneStatus;
+  slots: RuneNodeStat[][];
+}
+
+export interface StatShardRow {
+  label: string;
+  items: RuneNodeStat[];
+}
+
 export interface RuneWPA {
   id: number;
   name: string;
@@ -54,11 +84,6 @@ export interface RuneWPA {
   games: number;
   pick_rate: number;
   wpa: number;
-}
-
-export interface RuneGroup {
-  label: string;
-  items: RuneWPA[];
 }
 
 export interface ScalingPoint {
@@ -122,9 +147,9 @@ export interface ChampionDetailResponse {
   runes: {
     keystones: RuneWPA[];
     secondary_trees: RuneWPA[];
-    primary_minors?: RuneGroup[];
-    secondary_minors?: RuneWPA[];
-    stat_shards?: RuneGroup[];
+    primary_trees: RuneTreeGrid[];
+    secondary_trees_grid: RuneTreeGrid[];
+    stat_shard_grid: StatShardRow[];
   };
   scaling: {
     archetype: string;
