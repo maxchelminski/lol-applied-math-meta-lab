@@ -33,7 +33,7 @@ export interface FilterBarProps {
 export function FilterBar({ showRole = true }: FilterBarProps) {
   const pathname = usePathname();
   const router = useRouter();
-  const { filters, setFilters } = useFilters();
+  const { filters, minDate, maxDate, setFilters } = useFilters();
 
   const handleLogout = async () => {
     await apiFetch("/api/auth/logout", { method: "POST" }).catch(() => {});
@@ -109,6 +109,8 @@ export function FilterBar({ showRole = true }: FilterBarProps) {
             <DateRangePicker
               startDate={filters.startDate}
               endDate={filters.endDate}
+              minDate={minDate ?? undefined}
+              maxDate={maxDate ?? undefined}
               onChange={(startDate, endDate) =>
                 setFilters((prev) => ({ ...prev, startDate, endDate }))
               }

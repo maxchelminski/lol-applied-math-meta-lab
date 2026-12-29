@@ -2,12 +2,12 @@
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Calendar, ChevronLeft, ChevronRight } from "lucide-react";
-import { DATA_START_DATE } from "@/lib/filters";
 
 export interface DateRangePickerProps {
   startDate: string;
   endDate: string;
   minDate?: string;
+  maxDate?: string;
   onChange: (start: string, end: string) => void;
 }
 
@@ -94,10 +94,25 @@ const PRESETS: { id: string; label: string; days: number | null }[] = [
   { id: "all", label: "All", days: null },
 ];
 
+function dayCellWrapClass(isStart: boolean, isEnd: boolean, inRange: boolean, single: boolean): string {
+  if (inRange) return "bg-emerald-500/12";
+  if (isStart && !single) return "rounded-l-md bg-gradient-to-r from-transparent to-emerald-500/12";
+  if (isEnd && !single) return "rounded-r-md bg-gradient-to-l from-transparent to-emerald-500/12";
+  return "";
+}
+
+function dayCellBtnClass(isDisabled: boolean, isEndpoint: boolean, inRange: boolean): string {
+  if (isDisabled) return "text-zinc-700 cursor-not-allowed";
+  if (isEndpoint) return "bg-emerald-500 font-semibold text-zinc-950 shadow-sm shadow-emerald-500/30 cursor-pointer";
+  if (inRange) return "text-emerald-200 hover:bg-emerald-500/25 cursor-pointer";
+  return "text-zinc-300 hover:bg-white/[0.08] hover:text-white cursor-pointer";
+}
+
 export function DateRangePicker({
   startDate,
   endDate,
-  minDate = DATA_START_DATE,
+  minDate,
+  maxDate,
   onChange,
 }: DateRangePickerProps) {
   const [open, setOpen] = useState(false);
@@ -141,9 +156,11 @@ export function DateRangePicker({
 
   const viewYear = viewDate.getFullYear();
   const viewMonth = viewDate.getMonth();
-  const minD = useMemo(() => parseISO(minDate), [minDate]);
+  const minD = useMemo(() => (minDate ? parseISO(minDate) : null), [minDate]);
   const canGoPrev =
-    viewYear > minD.getFullYear() || (viewYear === minD.getFullYear() && viewMonth > minD.getMonth());
+    !minD ||
+    viewYear > minD.getFullYear() ||
+    (viewYear === minD.getFullYear() && viewMonth > minD.getMonth());
   const cells = useMemo(() => buildMonthGrid(viewYear, viewMonth), [viewYear, viewMonth]);
 
   const previewStart = useMemo(() => {
@@ -163,7 +180,7 @@ export function DateRangePicker({
   const currentDays = useMemo(() => diffDays(startDate, endDate), [startDate, endDate]);
 
   const handleDayClick = (iso: string) => {
-    if (iso < minDate) return;
+    if (minDate && iso < minDate) return;
     if (!pendingStart) {
       setPendingStart(iso);
       setHoveredDate(iso);
@@ -171,27 +188,27 @@ export function DateRangePicker({
     }
     const s = pendingStart <= iso ? pendingStart : iso;
     const e = pendingStart <= iso ? iso : pendingStart;
-    onChange(s < minDate ? minDate : s, e);
+    onChange(minDate && s < minDate ? minDate : s, e);
     setPendingStart(null);
     setHoveredDate(null);
     setOpen(false);
   };
 
   const handlePreset = (days: number | null) => {
-    const end = new Date();
-    const start = new Date();
+    const todayIso = toISO(new Date());
+    const end = maxDate && maxDate > todayIso ? parseISO(maxDate) : new Date();
+    const start = new Date(end);
     let sIso: string;
     if (days === null) {
-      sIso = minDate;
+      sIso = minDate ?? "2024-01-01";
     } else {
       start.setDate(end.getDate() - days);
       const raw = toISO(start);
-      sIso = raw < minDate ? minDate : raw;
+      sIso = minDate && raw < minDate ? minDate : raw;
     }
-    const rawEnd = toISO(end);
-    const eIso = rawEnd < minDate ? minDate : rawEnd;
+    const eIso = toISO(end);
     onChange(sIso, eIso);
-    setViewDate(parseISO(eIso));
+    setViewDate(end);
     setPendingStart(null);
     setHoveredDate(null);
     setOpen(false);
@@ -227,8 +244,9 @@ export function DateRangePicker({
               Presets
             </span>
             {PRESETS.map((p) => {
+              const allKey = minDate ?? "2024-01-01";
               const isActive =
-                p.days === null ? startDate === minDate : currentDays === p.days && startDate !== minDate;
+                p.days === null ? startDate === allKey : currentDays === p.days && startDate !== allKey;
               return (
                 <button
                   key={p.id}
@@ -292,7 +310,7 @@ export function DateRangePicker({
                   return <div key={`empty-${idx}`} className="h-8" />;
                 }
                 const iso = toISO(date);
-                const isDisabled = iso < minDate;
+                const isDisabled = Boolean(minDate && iso < minDate);
                 const isStart = !isDisabled && iso === previewStart;
                 const isEnd = !isDisabled && iso === previewEnd;
                 const isEndpoint = isStart || isEnd;
@@ -301,15 +319,12 @@ export function DateRangePicker({
                 return (
                   <div
                     key={iso}
-                    className={`flex h-8 items-center justify-center ${
-                      inRange
-                        ? "bg-emerald-500/12"
-                        : isStart && previewStart !== previewEnd
-                        ? "rounded-l-md bg-gradient-to-r from-transparent to-emerald-500/12"
-                        : isEnd && previewStart !== previewEnd
-                        ? "rounded-r-md bg-gradient-to-l from-transparent to-emerald-500/12"
-                        : ""
-                    }`}
+                    className={`flex h-8 items-center justify-center ${dayCellWrapClass(
+                      isStart,
+                      isEnd,
+                      inRange,
+                      previewStart === previewEnd
+                    )}`}
                   >
                     <button
                       type="button"
@@ -318,15 +333,11 @@ export function DateRangePicker({
                       onMouseEnter={() => {
                         if (pendingStart && !isDisabled) setHoveredDate(iso);
                       }}
-                      className={`flex h-7 w-7 items-center justify-center rounded-md font-mono text-[11.5px] transition-colors ${
-                        isDisabled
-                          ? "text-zinc-700 cursor-not-allowed"
-                          : isEndpoint
-                          ? "bg-emerald-500 font-semibold text-zinc-950 shadow-sm shadow-emerald-500/30 cursor-pointer"
-                          : inRange
-                          ? "text-emerald-200 hover:bg-emerald-500/25 cursor-pointer"
-                          : "text-zinc-300 hover:bg-white/[0.08] hover:text-white cursor-pointer"
-                      }`}
+                      className={`flex h-7 w-7 items-center justify-center rounded-md font-mono text-[11.5px] transition-colors ${dayCellBtnClass(
+                        isDisabled,
+                        isEndpoint,
+                        inRange
+                      )}`}
                     >
                       {date.getDate()}
                     </button>
