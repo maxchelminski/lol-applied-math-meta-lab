@@ -2,7 +2,7 @@
 
 import { useEffect, useMemo, useState } from "react";
 import Link from "next/link";
-import { X } from "lucide-react";
+import { Lock, X } from "lucide-react";
 import {
   CartesianGrid,
   ResponsiveContainer,
@@ -14,7 +14,7 @@ import {
 } from "recharts";
 import { ChampionPicker } from "@/components/ChampionPicker";
 import { FilterBar } from "@/components/FilterBar";
-import { SelectMenu } from "@/components/SelectMenu";
+import { RoleIcon } from "@/components/RoleIcon";
 import { apiFetch, AsyncState, buildQuery, DraftRecommendation, SpectralResponse } from "@/lib/api";
 import { useFilters } from "@/lib/filters";
 
@@ -29,14 +29,211 @@ const CLUSTER_COLORS = [
   "#a78bfa",
 ];
 
-const ROLE_OPTIONS = [
-  { value: "ALL", label: "Target: All Roles" },
-  { value: "TOP", label: "Target: Top" },
-  { value: "JUNGLE", label: "Target: Jungle" },
-  { value: "MID", label: "Target: Mid" },
-  { value: "BOT", label: "Target: Bot" },
-  { value: "SUPPORT", label: "Target: Support" },
-];
+interface DraftPick {
+  champion_id: number;
+  role: string;
+}
+
+interface DraftCandidateOption {
+  champion_id: number;
+  name: string;
+  icon_url: string;
+  defaultRole: string;
+}
+
+const DRAFT_ROLES = [
+  { value: "TOP", title: "Top" },
+  { value: "JUNGLE", title: "Jungle" },
+  { value: "MID", title: "Mid" },
+  { value: "BOT", title: "Bot" },
+  { value: "SUPPORT", title: "Support" },
+] as const;
+
+const TARGET_ROLES = [
+  { value: "ALL", title: "All Roles" },
+  ...DRAFT_ROLES,
+] as const;
+
+function pickInitialRole(defaultRole: string, takenRoles: Set<string>): string {
+  const normalized = defaultRole.toUpperCase();
+  if (DRAFT_ROLES.some((r) => r.value === normalized) && !takenRoles.has(normalized)) {
+    return normalized;
+  }
+  return DRAFT_ROLES.find((r) => !takenRoles.has(r.value))?.value ?? "";
+}
+
+function DraftSideBuilder({
+  side,
+  picks,
+  champions,
+  nodeById,
+  excludeIds,
+  onLockIn,
+  onRemove,
+  onClear,
+}: {
+  side: "ally" | "enemy";
+  picks: DraftPick[];
+  champions: DraftCandidateOption[];
+  nodeById: Map<number, SpectralResponse["nodes"][number]>;
+  excludeIds: number[];
+  onLockIn: (pick: DraftPick) => void;
+  onRemove: (championId: number) => void;
+  onClear: () => void;
+}) {
+  const [pendingChampId, setPendingChampId] = useState<number | undefined>(undefined);
+  const [pendingRole, setPendingRole] = useState("");
+  const isAlly = side === "ally";
+  const takenRoles = useMemo(() => new Set(picks.map((p) => p.role)), [picks]);
+  const isFull = picks.length >= 5;
+  const canLock = !isFull && pendingChampId !== undefined && pendingRole !== "";
+
+  const pickerItems = useMemo(
+    () => champions.map((c) => ({ champion_id: c.champion_id, name: c.name, icon_url: c.icon_url })),
+    [champions]
+  );
+
+  const borderCls = isAlly ? "border-emerald-500/20" : "border-rose-500/20";
+  const dotCls = isAlly ? "bg-emerald-400" : "bg-rose-400";
+  const titleCls = isAlly ? "text-emerald-300" : "text-rose-300";
+  const chipBorder = isAlly ? "border-emerald-400/25" : "border-rose-400/25";
+  const activeRoleCls = isAlly
+    ? "bg-emerald-500/20 ring-1 ring-emerald-400/40"
+    : "bg-rose-500/20 ring-1 ring-rose-400/40";
+  const lockBtnCls = canLock
+    ? isAlly
+      ? "bg-emerald-500/20 text-emerald-200 ring-emerald-400/40 hover:bg-emerald-500/30 cursor-pointer"
+      : "bg-rose-500/20 text-rose-200 ring-rose-400/40 hover:bg-rose-500/30 cursor-pointer"
+    : "bg-white/[0.03] text-zinc-600 ring-white/[0.06] cursor-not-allowed";
+
+  const handleSelectChamp = (cid: number) => {
+    setPendingChampId(cid);
+    const match = champions.find((c) => c.champion_id === cid);
+    setPendingRole(pickInitialRole(match?.defaultRole ?? "", takenRoles));
+  };
+
+  const handleLock = () => {
+    if (!canLock || pendingChampId === undefined) return;
+    onLockIn({ champion_id: pendingChampId, role: pendingRole });
+    setPendingChampId(undefined);
+    setPendingRole("");
+  };
+
+  return (
+    <div className={`rounded-xl bg-[#07090e] border ${borderCls} p-5 space-y-4`}>
+      <div className="flex items-center justify-between">
+        <div className="flex items-center gap-2">
+          <span className={`h-2 w-2 rounded-full ${dotCls}`} />
+          <span className={`text-xs font-semibold uppercase tracking-wider ${titleCls}`}>
+            {isAlly ? "Blue Side · Allies" : "Red Side · Enemies"} ({picks.length}/5)
+          </span>
+        </div>
+        {picks.length > 0 && (
+          <button
+            type="button"
+            onClick={onClear}
+            className="text-[11px] text-zinc-500 hover:text-zinc-200 transition-colors cursor-pointer"
+          >
+            Clear
+          </button>
+        )}
+      </div>
+
+      <div className="space-y-2.5">
+        <ChampionPicker
+          champions={pickerItems}
+          value={pendingChampId}
+          excludeIds={excludeIds}
+          disabled={isFull}
+          onSelect={handleSelectChamp}
+          placeholder={isFull ? "Team full (5/5)" : "1. Select champion…"}
+          className="w-full"
+        />
+
+        <div className="flex items-center gap-2">
+          <div className="inline-flex flex-1 rounded-lg bg-[#0e1118] border border-white/[0.07] p-0.5 gap-0.5">
+            {DRAFT_ROLES.map((r) => {
+              const taken = takenRoles.has(r.value);
+              const active = !taken && pendingRole === r.value;
+              return (
+                <button
+                  key={r.value}
+                  type="button"
+                  disabled={taken || isFull}
+                  title={taken ? `${r.title} (taken)` : r.title}
+                  aria-label={r.title}
+                  aria-pressed={active}
+                  onClick={() => setPendingRole(r.value)}
+                  className={`flex-1 flex items-center justify-center py-1.5 rounded-md transition-all ${
+                    taken || isFull
+                      ? "opacity-25 cursor-not-allowed"
+                      : active
+                      ? `${activeRoleCls} cursor-pointer`
+                      : "hover:bg-white/[0.04] cursor-pointer"
+                  }`}
+                >
+                  <RoleIcon
+                    role={r.value}
+                    size={16}
+                    className={active ? "opacity-100 brightness-125" : "opacity-55"}
+                  />
+                </button>
+              );
+            })}
+          </div>
+          <button
+            type="button"
+            disabled={!canLock}
+            onClick={handleLock}
+            className={`inline-flex h-9 items-center gap-1.5 rounded-lg px-3.5 text-xs font-semibold ring-1 transition-all shrink-0 ${lockBtnCls}`}
+          >
+            <Lock className="w-3.5 h-3.5" />
+            Lock In
+          </button>
+        </div>
+      </div>
+
+      <div className="flex flex-wrap gap-2 min-h-[42px]">
+        {picks.length === 0 ? (
+          <span className="text-xs text-zinc-600 self-center">
+            {isAlly ? "No allies locked in yet." : "No enemies locked in yet."}
+          </span>
+        ) : (
+          picks.map((pick) => {
+            const n = nodeById.get(pick.champion_id);
+            if (!n) return null;
+            return (
+              <span
+                key={pick.champion_id}
+                className={`inline-flex items-center gap-2 rounded-lg bg-[#141824] border ${chipBorder} pl-1.5 pr-2 py-1 text-xs text-zinc-100`}
+              >
+                {n.icon_url ? (
+                  <img
+                    src={n.icon_url}
+                    alt={n.name}
+                    className="w-6 h-6 rounded-md object-cover"
+                  />
+                ) : null}
+                <span className="font-medium">{n.name}</span>
+                <span title={pick.role} className="inline-flex items-center">
+                  <RoleIcon role={pick.role} size={14} className="opacity-80" />
+                </span>
+                <button
+                  type="button"
+                  onClick={() => onRemove(pick.champion_id)}
+                  className="text-zinc-500 hover:text-white transition-colors cursor-pointer"
+                  aria-label={`Remove ${n.name}`}
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </span>
+            );
+          })
+        )}
+      </div>
+    </div>
+  );
+}
 
 interface ChampionIconDotProps {
   cx?: number;
@@ -184,8 +381,8 @@ export default function SpectralPage() {
     key: "",
     state: { status: "loading" },
   });
-  const [allies, setAllies] = useState<number[]>([]);
-  const [enemies, setEnemies] = useState<number[]>([]);
+  const [allies, setAllies] = useState<DraftPick[]>([]);
+  const [enemies, setEnemies] = useState<DraftPick[]>([]);
   const [targetRole, setTargetRole] = useState("ALL");
   const [recs, setRecs] = useState<DraftRecommendation[]>([]);
 
@@ -211,8 +408,8 @@ export default function SpectralPage() {
     apiFetch<{ recommendations: DraftRecommendation[] }>("/api/v1/draft/recommend", {
       method: "POST",
       body: JSON.stringify({
-        allies,
-        enemies,
+        allies: allies.map((p) => p.champion_id),
+        enemies: enemies.map((p) => p.champion_id),
         target_role: targetRole,
         start_date: filters.startDate,
         end_date: filters.endDate,
@@ -233,13 +430,13 @@ export default function SpectralPage() {
     filters.region,
   ]);
 
-  const pickerChampions = useMemo(
+  const pickerChampions = useMemo<DraftCandidateOption[]>(
     () =>
       (data?.nodes ?? []).map((n) => ({
         champion_id: n.champion_id,
         name: n.name,
         icon_url: n.icon_url,
-        role: n.role,
+        defaultRole: n.role,
       })),
     [data]
   );
@@ -250,13 +447,16 @@ export default function SpectralPage() {
     return map;
   }, [data]);
 
-  const addPick = (cid: number, list: number[], setter: (v: number[]) => void) => {
-    if (!list.includes(cid) && list.length < 5) {
-      setter([...list, cid]);
+  const lockInPick = (pick: DraftPick, list: DraftPick[], setter: (v: DraftPick[]) => void) => {
+    if (!list.some((p) => p.champion_id === pick.champion_id) && list.length < 5) {
+      setter([...list, pick]);
     }
   };
 
-  const excludedIds = [...allies, ...enemies];
+  const excludedIds = [
+    ...allies.map((p) => p.champion_id),
+    ...enemies.map((p) => p.champion_id),
+  ];
 
   return (
     <div className="min-h-screen bg-[#07090e]">
@@ -309,150 +509,60 @@ export default function SpectralPage() {
                   Ranks picks by expected win-rate gain: ally synergy + enemy matchups + champion base win rate + blind safety.
                 </p>
               </div>
-              <SelectMenu
-                value={targetRole}
-                options={ROLE_OPTIONS}
-                onChange={setTargetRole}
-                className="w-48"
-              />
+              <div className="flex items-center gap-2.5">
+                <span className="text-[11px] font-medium uppercase tracking-wider text-zinc-500">
+                  Target Role
+                </span>
+                <div className="inline-flex rounded-lg bg-[#07090e] border border-white/[0.07] p-0.5 gap-0.5">
+                  {TARGET_ROLES.map((r) => {
+                    const active = targetRole === r.value;
+                    return (
+                      <button
+                        key={r.value}
+                        type="button"
+                        title={r.title}
+                        aria-label={r.title}
+                        aria-pressed={active}
+                        onClick={() => setTargetRole(r.value)}
+                        className={`flex h-8 w-8 items-center justify-center rounded-md transition-all cursor-pointer ${
+                          active
+                            ? "bg-emerald-500/20 ring-1 ring-emerald-400/40"
+                            : "hover:bg-white/[0.05]"
+                        }`}
+                      >
+                        <RoleIcon
+                          role={r.value}
+                          size={16}
+                          className={active ? "opacity-100 brightness-125" : "opacity-45 hover:opacity-80"}
+                        />
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
             </div>
 
             <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
-              {/* Blue Side (Allies) */}
-              <div className="rounded-xl bg-[#07090e] border border-emerald-500/20 p-5 space-y-4">
-                <div className="flex items-center justify-between">
-                  <div className="flex items-center gap-2">
-                    <span className="h-2 w-2 rounded-full bg-emerald-400" />
-                    <span className="text-xs font-semibold uppercase tracking-wider text-emerald-300">
-                      Blue Side · Allies ({allies.length}/5)
-                    </span>
-                  </div>
-                  {allies.length > 0 && (
-                    <button
-                      type="button"
-                      onClick={() => setAllies([])}
-                      className="text-[11px] text-zinc-500 hover:text-zinc-200 transition-colors cursor-pointer"
-                    >
-                      Clear
-                    </button>
-                  )}
-                </div>
-
-                <ChampionPicker
-                  champions={pickerChampions}
-                  value={undefined}
-                  excludeIds={excludedIds}
-                  onSelect={(id) => addPick(id, allies, setAllies)}
-                  placeholder={
-                    allies.length >= 5 ? "Allies team full" : "Add ally champion…"
-                  }
-                  className="w-full"
-                />
-
-                <div className="flex flex-wrap gap-2 min-h-[42px]">
-                  {allies.length === 0 ? (
-                    <span className="text-xs text-zinc-600 self-center">
-                      No allies selected yet.
-                    </span>
-                  ) : (
-                    allies.map((cid) => {
-                      const n = nodeById.get(cid);
-                      if (!n) return null;
-                      return (
-                        <span
-                          key={cid}
-                          className="inline-flex items-center gap-2 rounded-lg bg-[#141824] border border-emerald-400/25 pl-1.5 pr-2 py-1 text-xs text-zinc-100"
-                        >
-                          {n.icon_url ? (
-                            <img
-                              src={n.icon_url}
-                              alt={n.name}
-                              className="w-6 h-6 rounded-md object-cover"
-                            />
-                          ) : null}
-                          <span className="font-medium">{n.name}</span>
-                          <button
-                            type="button"
-                            onClick={() => setAllies(allies.filter((x) => x !== cid))}
-                            className="text-zinc-500 hover:text-white transition-colors cursor-pointer"
-                            aria-label={`Remove ${n.name}`}
-                          >
-                            <X className="w-3.5 h-3.5" />
-                          </button>
-                        </span>
-                      );
-                    })
-                  )}
-                </div>
-              </div>
-
-              {/* Red Side (Enemies) */}
-              <div className="rounded-xl bg-[#07090e] border border-rose-500/20 p-5 space-y-4">
-                <div className="flex items-center justify-between">
-                  <div className="flex items-center gap-2">
-                    <span className="h-2 w-2 rounded-full bg-rose-400" />
-                    <span className="text-xs font-semibold uppercase tracking-wider text-rose-300">
-                      Red Side · Enemies ({enemies.length}/5)
-                    </span>
-                  </div>
-                  {enemies.length > 0 && (
-                    <button
-                      type="button"
-                      onClick={() => setEnemies([])}
-                      className="text-[11px] text-zinc-500 hover:text-zinc-200 transition-colors cursor-pointer"
-                    >
-                      Clear
-                    </button>
-                  )}
-                </div>
-
-                <ChampionPicker
-                  champions={pickerChampions}
-                  value={undefined}
-                  excludeIds={excludedIds}
-                  onSelect={(id) => addPick(id, enemies, setEnemies)}
-                  placeholder={
-                    enemies.length >= 5 ? "Enemies team full" : "Add enemy champion…"
-                  }
-                  className="w-full"
-                />
-
-                <div className="flex flex-wrap gap-2 min-h-[42px]">
-                  {enemies.length === 0 ? (
-                    <span className="text-xs text-zinc-600 self-center">
-                      No enemies selected yet.
-                    </span>
-                  ) : (
-                    enemies.map((cid) => {
-                      const n = nodeById.get(cid);
-                      if (!n) return null;
-                      return (
-                        <span
-                          key={cid}
-                          className="inline-flex items-center gap-2 rounded-lg bg-[#141824] border border-rose-400/25 pl-1.5 pr-2 py-1 text-xs text-zinc-100"
-                        >
-                          {n.icon_url ? (
-                            <img
-                              src={n.icon_url}
-                              alt={n.name}
-                              className="w-6 h-6 rounded-md object-cover"
-                            />
-                          ) : null}
-                          <span className="font-medium">{n.name}</span>
-                          <button
-                            type="button"
-                            onClick={() => setEnemies(enemies.filter((x) => x !== cid))}
-                            className="text-zinc-500 hover:text-white transition-colors cursor-pointer"
-                            aria-label={`Remove ${n.name}`}
-                          >
-                            <X className="w-3.5 h-3.5" />
-                          </button>
-                        </span>
-                      );
-                    })
-                  )}
-                </div>
-              </div>
+              <DraftSideBuilder
+                side="ally"
+                picks={allies}
+                champions={pickerChampions}
+                nodeById={nodeById}
+                excludeIds={excludedIds}
+                onLockIn={(pick) => lockInPick(pick, allies, setAllies)}
+                onRemove={(cid) => setAllies(allies.filter((p) => p.champion_id !== cid))}
+                onClear={() => setAllies([])}
+              />
+              <DraftSideBuilder
+                side="enemy"
+                picks={enemies}
+                champions={pickerChampions}
+                nodeById={nodeById}
+                excludeIds={excludedIds}
+                onLockIn={(pick) => lockInPick(pick, enemies, setEnemies)}
+                onRemove={(cid) => setEnemies(enemies.filter((p) => p.champion_id !== cid))}
+                onClear={() => setEnemies([])}
+              />
             </div>
 
             {/* Ranked Candidate Cards */}

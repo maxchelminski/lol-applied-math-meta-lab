@@ -7,7 +7,6 @@ export interface ChampionPickerItem {
   champion_id: number;
   name: string;
   icon_url: string;
-  role?: string;
 }
 
 export interface ChampionPickerProps {
@@ -17,14 +16,7 @@ export interface ChampionPickerProps {
   placeholder?: string;
   className?: string;
   excludeIds?: number[];
-}
-
-function formatRole(role?: string): string {
-  if (!role) return "";
-  const up = role.toUpperCase();
-  if (up === "SUPPORT") return "SUP";
-  if (up === "JUNGLE") return "JNG";
-  return up;
+  disabled?: boolean;
 }
 
 export function ChampionPicker({
@@ -34,6 +26,7 @@ export function ChampionPicker({
   placeholder = "Select champion…",
   className = "",
   excludeIds,
+  disabled = false,
 }: ChampionPickerProps) {
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
@@ -75,10 +68,7 @@ export function ChampionPicker({
     return champions.filter((c) => {
       if (excluded.has(c.champion_id)) return false;
       if (!q) return true;
-      return (
-        c.name.toLowerCase().includes(q) ||
-        (c.role ?? "").toLowerCase().includes(q)
-      );
+      return c.name.toLowerCase().includes(q);
     });
   }, [champions, excludeIds, query]);
 
@@ -86,11 +76,16 @@ export function ChampionPicker({
     <div ref={rootRef} className={`relative ${className}`}>
       <button
         type="button"
-        onClick={() => setOpen((v) => !v)}
-        className={`flex h-9 w-full items-center justify-between gap-2 rounded-lg bg-[#0e1118] px-2.5 text-left text-xs ring-1 transition-all cursor-pointer ${
-          open
-            ? "bg-[#141824] text-white ring-indigo-400/50"
-            : "text-zinc-200 ring-white/[0.08] hover:bg-[#141824] hover:ring-white/[0.16]"
+        disabled={disabled}
+        onClick={() => {
+          if (!disabled) setOpen((v) => !v);
+        }}
+        className={`flex h-9 w-full items-center justify-between gap-2 rounded-lg bg-[#0e1118] px-2.5 text-left text-xs ring-1 transition-all ${
+          disabled
+            ? "cursor-not-allowed opacity-50 text-zinc-500 ring-white/[0.06]"
+            : open
+            ? "cursor-pointer bg-[#141824] text-white ring-indigo-400/50"
+            : "cursor-pointer text-zinc-200 ring-white/[0.08] hover:bg-[#141824] hover:ring-white/[0.16]"
         }`}
         aria-haspopup="listbox"
         aria-expanded={open}
@@ -112,11 +107,6 @@ export function ChampionPicker({
               <span className="truncate font-medium text-zinc-100">
                 {selected.name}
               </span>
-              {selected.role && (
-                <span className="shrink-0 rounded bg-white/[0.06] px-1.5 py-0.5 font-mono text-[10px] text-zinc-400">
-                  {formatRole(selected.role)}
-                </span>
-              )}
             </>
           ) : (
             <span className="truncate text-zinc-500">{placeholder}</span>
@@ -193,11 +183,6 @@ export function ChampionPicker({
                       <span className="truncate font-medium">{champ.name}</span>
                     </span>
                     <span className="flex shrink-0 items-center gap-1.5">
-                      {champ.role && (
-                        <span className="rounded bg-white/[0.05] px-1.5 py-0.5 font-mono text-[10px] text-zinc-400">
-                          {formatRole(champ.role)}
-                        </span>
-                      )}
                       {isSelected && <Check className="h-3.5 w-3.5 text-emerald-400" />}
                     </span>
                   </button>

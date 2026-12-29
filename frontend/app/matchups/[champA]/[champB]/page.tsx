@@ -17,16 +17,17 @@ import {
 import { ChampionPicker } from "@/components/ChampionPicker";
 import { FilterBar } from "@/components/FilterBar";
 import { ItemWPATable } from "@/components/ItemWPATable";
+import { RoleIcon } from "@/components/RoleIcon";
 import { apiFetch, AsyncState, buildQuery, ChampionMetaRow, ItemSlotRow, ScalingPoint } from "@/lib/api";
 import { useFilters } from "@/lib/filters";
 import { formatScalingLabel } from "@/lib/labels";
 
 const ROLE_PILLS = [
-  { value: "TOP", label: "TOP" },
-  { value: "JUNGLE", label: "JNG" },
-  { value: "MID", label: "MID" },
-  { value: "BOT", label: "BOT" },
-  { value: "SUPPORT", label: "SUP" },
+  { value: "TOP", title: "Top" },
+  { value: "JUNGLE", title: "Jungle" },
+  { value: "MID", title: "Mid" },
+  { value: "BOT", title: "Bot" },
+  { value: "SUPPORT", title: "Support" },
 ] as const;
 
 const TIER_SHORT: Record<string, string> = {
@@ -97,7 +98,7 @@ function MatchupSideControls({
   scalingArchetype?: string;
   role: string;
   onRoleChange: (nextRole: string) => void;
-  champions: { champion_id: number; name: string; icon_url: string; role: string }[];
+  champions: { champion_id: number; name: string; icon_url: string }[];
   value: number;
   excludeId: number;
   onSelectChampion: (id: number) => void;
@@ -106,8 +107,8 @@ function MatchupSideControls({
   const ringCls = isA ? "ring-emerald-400/30" : "ring-rose-400/30";
   const textCls = isA ? "text-emerald-300" : "text-rose-300";
   const pillCls = isA
-    ? "bg-emerald-500/20 text-emerald-300 ring-1 ring-emerald-400/30"
-    : "bg-rose-500/20 text-rose-300 ring-1 ring-rose-400/30";
+    ? "bg-emerald-500/20 ring-1 ring-emerald-400/40"
+    : "bg-rose-500/20 ring-1 ring-rose-400/40";
   const icon = champ?.icon_url ? (
     <img src={champ.icon_url} alt={champ.name} className={`w-16 h-16 rounded-2xl ring-1 ${ringCls} bg-[#141824] object-cover shrink-0`} />
   ) : (
@@ -123,19 +124,29 @@ function MatchupSideControls({
         </div>
         {!isA && icon}
       </div>
-      <div className="inline-flex w-full rounded-lg bg-[#07090e]/85 border border-white/[0.07] p-0.5">
-        {ROLE_PILLS.map((r) => (
-          <button
-            key={r.value}
-            type="button"
-            onClick={() => onRoleChange(r.value)}
-            className={`flex-1 py-1 rounded-md text-[10px] font-medium tracking-wide transition-all cursor-pointer ${
-              role === r.value ? pillCls : "text-zinc-500 hover:text-zinc-200"
-            }`}
-          >
-            {r.label}
-          </button>
-        ))}
+      <div className="inline-flex w-full rounded-lg bg-[#07090e]/85 border border-white/[0.07] p-0.5 gap-0.5">
+        {ROLE_PILLS.map((r) => {
+          const active = role === r.value;
+          return (
+            <button
+              key={r.value}
+              type="button"
+              title={r.title}
+              aria-label={r.title}
+              aria-pressed={active}
+              onClick={() => onRoleChange(r.value)}
+              className={`flex-1 flex items-center justify-center py-1.5 rounded-md transition-all cursor-pointer ${
+                active ? pillCls : "hover:bg-white/[0.04]"
+              }`}
+            >
+              <RoleIcon
+                role={r.value}
+                size={18}
+                className={active ? "opacity-100 brightness-125" : "opacity-45 hover:opacity-80"}
+              />
+            </button>
+          );
+        })}
       </div>
       <ChampionPicker
         champions={champions}
@@ -218,7 +229,7 @@ function buildCombinedScaling(data: MatchupResponse | null) {
 function toPickerOptions(roster: ChampionMetaRow[], role: string) {
   return roster
     .filter((c) => !role || c.role === role)
-    .map((c) => ({ champion_id: c.champion_id, name: c.name, icon_url: c.icon_url, role: c.role }));
+    .map((c) => ({ champion_id: c.champion_id, name: c.name, icon_url: c.icon_url }));
 }
 
 export default function MatchupPage() {
