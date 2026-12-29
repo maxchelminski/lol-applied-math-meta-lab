@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from abc import ABC, abstractmethod
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any, Literal, TypedDict
 
@@ -44,6 +45,26 @@ CONTEXT_CLAUSES: dict[str, str] = {
 
 _LIVE_MATCH_ID_RE = re.compile(r"^[A-Z0-9]+_\d{8,}$")
 _HALF = 2.0
+
+_CHAMP_PARTICIPANT_COLS = (
+    "champion_id, role, win, kills, deaths, assists, keystone_id, secondary_tree_id, "
+    "primary_rune_1, primary_rune_2, primary_rune_3, secondary_rune_1, secondary_rune_2, "
+    "stat_offense, stat_flex, stat_defense, mastery_points, champ_games_played"
+)
+_CHAMP_ITEM_COLS = "match_id, champion_id, role, slot_index, item_id, win, wp_before, wpa"
+_CHAMP_SCALING_COLS = "champion_id, minute, delta_wp_per_min, champ_level"
+
+_DUCKDB_MIGRATIONS = [
+    "ALTER TABLE participants ADD COLUMN IF NOT EXISTS primary_rune_1 INTEGER DEFAULT 0",
+    "ALTER TABLE participants ADD COLUMN IF NOT EXISTS primary_rune_2 INTEGER DEFAULT 0",
+    "ALTER TABLE participants ADD COLUMN IF NOT EXISTS primary_rune_3 INTEGER DEFAULT 0",
+    "ALTER TABLE participants ADD COLUMN IF NOT EXISTS secondary_rune_1 INTEGER DEFAULT 0",
+    "ALTER TABLE participants ADD COLUMN IF NOT EXISTS secondary_rune_2 INTEGER DEFAULT 0",
+    "ALTER TABLE participants ADD COLUMN IF NOT EXISTS stat_offense INTEGER DEFAULT 0",
+    "ALTER TABLE participants ADD COLUMN IF NOT EXISTS stat_flex INTEGER DEFAULT 0",
+    "ALTER TABLE participants ADD COLUMN IF NOT EXISTS stat_defense INTEGER DEFAULT 0",
+    "ALTER TABLE scaling_minute_scored ADD COLUMN IF NOT EXISTS champ_level INTEGER DEFAULT 1",
+]
 
 
 def expand_tiers(tier: str | None) -> list[str] | None:
@@ -117,9 +138,11 @@ class AnalyticsRepository(ABC):
 
     def get_date_bounds(self) -> DateBounds:
         t_matches = self._table("matches")
-        df = self._run_query(f"SELECT MIN(match_date) AS min_d, MAX(match_date) AS max_d, COUNT(*) AS cnt FROM {t_matches}", [])  # noqa: S608 - fixed identifier from _table()
-        reg_df = self._run_query(f"SELECT DISTINCT region FROM {t_matches} ORDER BY region", [])  # noqa: S608 - fixed identifier from _table()
-        sample_df = self._run_query(f"SELECT match_id FROM {t_matches} LIMIT 10", [])  # noqa: S608 - fixed identifier from _table()
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            f_bounds = pool.submit(self._run_query, f"SELECT MIN(match_date) AS min_d, MAX(match_date) AS max_d, COUNT(*) AS cnt FROM {t_matches}", [])  # noqa: S608 - fixed identifier from _table()
+            f_regs = pool.submit(self._run_query, f"SELECT DISTINCT region FROM {t_matches} ORDER BY region", [])  # noqa: S608 - fixed identifier from _table()
+            f_sample = pool.submit(self._run_query, f"SELECT match_id FROM {t_matches} LIMIT 10", [])  # noqa: S608 - fixed identifier from _table()
+            df, reg_df, sample_df = f_bounds.result(), f_regs.result(), f_sample.result()
         sample_ids = [str(x) for x in sample_df["match_id"].tolist()] if len(sample_df) else []
         row = df.iloc[0] if len(df) else None
         return {
@@ -132,7 +155,8 @@ class AnalyticsRepository(ABC):
 
     def fetch_participants(self, filters: QueryFilters, champion_id: int | None = None) -> pd.DataFrame:
         where, params = self._add_champ_filter(*self._where_clause(filters), "champion_id", champion_id)
-        return self._run_query(f"SELECT * FROM {self._table('participants')} WHERE {where}", params)  # noqa: S608 - parameterized where clause
+        cols = _CHAMP_PARTICIPANT_COLS if champion_id is not None else "*"
+        return self._run_query(f"SELECT {cols} FROM {self._table('participants')} WHERE {where}", params)  # noqa: S608 - parameterized where clause + static column list
 
     def fetch_participant_summary(self, filters: QueryFilters) -> pd.DataFrame:
         where, params = self._where_clause(filters)
@@ -185,11 +209,13 @@ class AnalyticsRepository(ABC):
     ) -> pd.DataFrame:
         where, params = self._add_champ_filter(*self._where_clause(filters), "champion_id", champion_id)
         where += CONTEXT_CLAUSES.get((context or "all").lower(), "")
-        return self._run_query(f"SELECT * FROM {self._table('item_events_scored')} WHERE {where}", params)  # noqa: S608 - parameterized where + static CONTEXT_CLAUSES
+        cols = _CHAMP_ITEM_COLS if champion_id is not None else "*"
+        return self._run_query(f"SELECT {cols} FROM {self._table('item_events_scored')} WHERE {where}", params)  # noqa: S608 - parameterized where + static CONTEXT_CLAUSES and column list
 
     def fetch_scaling_minutes(self, filters: QueryFilters, champion_id: int | None = None) -> pd.DataFrame:
         where, params = self._add_champ_filter(*self._where_clause(filters), "champion_id", champion_id)
-        return self._run_query(f"SELECT * FROM {self._table('scaling_minute_scored')} WHERE {where}", params)  # noqa: S608 - parameterized where clause
+        cols = _CHAMP_SCALING_COLS if champion_id is not None else "*"
+        return self._run_query(f"SELECT {cols} FROM {self._table('scaling_minute_scored')} WHERE {where}", params)  # noqa: S608 - parameterized where clause + static column list
 
     def fetch_pair_stats(
         self,
@@ -251,6 +277,8 @@ class DuckDBRepository(AnalyticsRepository):
         with duckdb.connect(self.db_path) as con:
             for ddl in DUCKDB_DDL:
                 con.execute(ddl)
+            for mig in _DUCKDB_MIGRATIONS:
+                con.execute(mig)
 
     def _table(self, name: str) -> str:
         return name

@@ -86,6 +86,14 @@ def test_champion_detail_and_contextual_wpa(client: TestClient) -> None:
     assert "counter_risk_pct" in d["champion"]
     assert "true_spread_pct" in d["champion"]
     assert len(d["champion"]["role_spreads"]) == 5
+    role_dist = d["role_distribution"]
+    assert len(role_dist) >= 1
+    for rr in role_dist:
+        assert {"role", "games", "pick_share", "win_rate"}.issubset(rr.keys())
+        assert rr["games"] > 0
+        assert 0.0 <= rr["pick_share"] <= 100.0
+        assert 0.0 <= rr["win_rate"] <= 100.0
+    assert 99.0 <= sum(rr["pick_share"] for rr in role_dist) <= 101.0
     assert len(d["scaling"]["points"]) >= 3
     assert "power_per_min" in d["scaling"]["points"][0]
     assert len(d["mastery"]["buckets"]) >= 1

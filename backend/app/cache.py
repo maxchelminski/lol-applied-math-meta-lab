@@ -51,6 +51,9 @@ class TTLCache:
 pair_bundle_cache = TTLCache(max_size=64, ttl_seconds=600.0)
 meta_cache = TTLCache(max_size=64, ttl_seconds=600.0)
 spectral_cache = TTLCache(max_size=64, ttl_seconds=600.0)
+metadata_cache = TTLCache(max_size=4, ttl_seconds=300.0)
+champion_detail_cache = TTLCache(max_size=128, ttl_seconds=600.0)
+champion_items_cache = TTLCache(max_size=128, ttl_seconds=600.0)
 
 
 def clear_caches() -> None:
@@ -58,3 +61,6 @@ def clear_caches() -> None:
     pair_bundle_cache.clear()
     meta_cache.clear()
     spectral_cache.clear()
+    metadata_cache.clear()
+    champion_detail_cache.clear()
+    champion_items_cache.clear()

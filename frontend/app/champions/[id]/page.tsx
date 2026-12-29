@@ -18,7 +18,7 @@ import {
 import { ArrowLeft } from "lucide-react";
 import { FilterBar } from "@/components/FilterBar";
 import { ItemWPATable } from "@/components/ItemWPATable";
-import { apiFetch, AsyncState, buildQuery, ChampionDetailResponse, ItemSlotRow, PairRow } from "@/lib/api";
+import { apiFetch, AsyncState, buildQuery, ChampionDetailResponse, ItemSlotRow, PairRow, RoleDistributionRow } from "@/lib/api";
 import { useFilters } from "@/lib/filters";
 import { formatRole, formatScalingLabel } from "@/lib/labels";
 
@@ -389,7 +389,67 @@ function RunesSection({ data }: { data: ChampionDetailResponse }) {
   );
 }
 
-function ChampionHero({ data }: { data: ChampionDetailResponse }) {
+function RoleSelectorBar({
+  roles,
+  activeRole,
+  onSelectRole,
+}: {
+  roles: RoleDistributionRow[];
+  activeRole: string;
+  onSelectRole: (role: string) => void;
+}) {
+  const active = (activeRole || "ALL").toUpperCase();
+  const activeCls = "bg-emerald-500/15 text-emerald-300 ring-1 ring-emerald-500/35";
+  const idleCls = "bg-white/[0.04] text-zinc-300 ring-1 ring-white/[0.08] hover:bg-white/[0.08] hover:text-white";
+  return (
+    <div className="flex flex-wrap items-center gap-1.5 mt-2.5 text-xs">
+      <button
+        type="button"
+        onClick={() => onSelectRole("ALL")}
+        className={`relative overflow-hidden px-2.5 py-1 rounded-md font-medium transition-colors cursor-pointer ${
+          active === "ALL" ? activeCls : idleCls
+        }`}
+      >
+        All
+      </button>
+      {roles.map((r) => {
+        const isActive = active === r.role.toUpperCase();
+        const label = formatRole(r.role);
+        return (
+          <button
+            key={r.role}
+            type="button"
+            title={`${label}: ${r.games.toLocaleString()} games · ${r.win_rate.toFixed(1)}% WR`}
+            onClick={() => onSelectRole(r.role)}
+            className={`relative overflow-hidden px-2.5 py-1 rounded-md font-medium transition-colors cursor-pointer ${
+              isActive ? activeCls : idleCls
+            }`}
+          >
+            <span>{label}</span>
+            <span className={`ml-1.5 font-mono tabular-nums ${isActive ? "text-emerald-200/90" : "text-zinc-400"}`}>
+              {r.pick_share.toFixed(1)}%
+            </span>
+            <span
+              aria-hidden="true"
+              className={`absolute bottom-0 left-0 h-[2px] ${isActive ? "bg-emerald-400" : "bg-white/25"}`}
+              style={{ width: `${Math.min(100, Math.max(4, r.pick_share))}%` }}
+            />
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
+function ChampionHero({
+  data,
+  activeRole,
+  onSelectRole,
+}: {
+  data: ChampionDetailResponse;
+  activeRole: string;
+  onSelectRole: (role: string) => void;
+}) {
   const c = data.champion;
   const kpis: { label: string; value: string; cls: string; title?: string }[] = [
     { label: "Win Rate", value: `${c.win_rate.toFixed(2)}%`, cls: c.win_rate >= 50 ? "text-emerald-400" : "text-rose-400" },
@@ -439,8 +499,12 @@ function ChampionHero({ data }: { data: ChampionDetailResponse }) {
           )}
           <div>
             <h1 className="text-3xl font-semibold tracking-tight text-white">{c.name}</h1>
-            <div className="flex flex-wrap items-center gap-2 mt-2.5 text-xs">
-              <span className="px-2.5 py-0.5 rounded-md bg-white/[0.06] text-zinc-200 ring-1 ring-white/[0.09]">{formatRole(c.role)}</span>
+            <RoleSelectorBar
+              roles={data.role_distribution ?? []}
+              activeRole={activeRole}
+              onSelectRole={onSelectRole}
+            />
+            <div className="flex flex-wrap items-center gap-2 mt-2 text-xs">
               <span className="px-2.5 py-0.5 rounded-md bg-emerald-500/10 text-emerald-300 ring-1 ring-emerald-500/20">
                 Scaling: {formatScalingLabel(c.scaling_archetype)}
               </span>
@@ -524,7 +588,7 @@ function resolveConditionedMatches(
 export default function ChampionDetailPage() {
   const params = useParams<{ id: string }>();
   const champId = Number(params.id);
-  const { filters } = useFilters();
+  const { filters, setFilters } = useFilters();
   const [context, setContext] = useState("all");
   const [selectionState, setSelectionState] = useState<{ champId: number; items: Record<number, number> }>({
     champId,
@@ -585,7 +649,14 @@ export default function ChampionDetailPage() {
           </div>
         ) : (
           <div className={`space-y-6 transition-opacity ${loading ? "opacity-70" : "opacity-100"}`}>
-            <ChampionHero data={data} />
+            <ChampionHero
+              data={data}
+              activeRole={filters.role}
+              onSelectRole={(role) => {
+                setFilters((prev) => ({ ...prev, role }));
+                setSelectionState({ champId, items: {} });
+              }}
+            />
 
             {/* Item WPA Table */}
             <ItemWPATable

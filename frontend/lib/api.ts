@@ -87,6 +87,13 @@ export interface PairRow {
   delta: number;
 }
 
+export interface RoleDistributionRow {
+  role: string;
+  games: number;
+  pick_share: number;
+  win_rate: number;
+}
+
 export interface ChampionDetailResponse {
   champion: {
     id: number;
@@ -109,6 +116,7 @@ export interface ChampionDetailResponse {
     mastery_delta: number | null;
     scaling_archetype: string;
   };
+  role_distribution: RoleDistributionRow[];
   context: string;
   item_slots: ItemSlotRow[];
   runes: {
@@ -172,7 +180,33 @@ export interface DraftRecommendation {
   total_score: number;
 }
 
-export async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
+const CLIENT_CACHE_TTL_MS = 120_000;
+const CLIENT_CACHE_MAX = 100;
+const getCache = new Map<string, { expiresAt: number; data: unknown }>();
+const inFlightGets = new Map<string, Promise<unknown>>();
+
+function readClientCache<T>(key: string): { hit: true; value: T } | { hit: false } {
+  const entry = getCache.get(key);
+  if (!entry) return { hit: false };
+  if (Date.now() >= entry.expiresAt) {
+    getCache.delete(key);
+    return { hit: false };
+  }
+  getCache.delete(key);
+  getCache.set(key, entry);
+  return { hit: true, value: entry.data as T };
+}
+
+function writeClientCache(key: string, data: unknown): void {
+  if (getCache.has(key)) getCache.delete(key);
+  getCache.set(key, { expiresAt: Date.now() + CLIENT_CACHE_TTL_MS, data });
+  if (getCache.size > CLIENT_CACHE_MAX) {
+    const oldest = getCache.keys().next().value;
+    if (oldest !== undefined) getCache.delete(oldest);
+  }
+}
+
+async function rawFetchJson<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(path, {
     credentials: "include",
     headers: { "Content-Type": "application/json", ...(init?.headers || {}) },
@@ -187,6 +221,29 @@ export async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> 
     throw new Error(text || `HTTP ${res.status}`);
   }
   return res.json() as Promise<T>;
+}
+
+export async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
+  const isCacheableGet =
+    path.startsWith("/api/v1/") && (!init || !init.method || init.method.toUpperCase() === "GET");
+  if (!isCacheableGet) return rawFetchJson<T>(path, init);
+
+  const cached = readClientCache<T>(path);
+  if (cached.hit) return cached.value;
+
+  const existing = inFlightGets.get(path);
+  if (existing) return existing as Promise<T>;
+
+  const promise = rawFetchJson<T>(path, init)
+    .then((data) => {
+      writeClientCache(path, data);
+      return data;
+    })
+    .finally(() => {
+      inFlightGets.delete(path);
+    });
+  inFlightGets.set(path, promise);
+  return promise;
 }
 
 export function buildQuery(params: Record<string, string | number | undefined>): string {

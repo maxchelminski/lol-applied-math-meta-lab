@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from typing import Annotated, Any, cast
 
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -17,7 +18,14 @@ from app.analytics.scaling import compute_all_scaling_archetypes, compute_scalin
 from app.analytics.spectral import compute_spectral_topology, recommend_draft_picks
 from app.analytics.wpa import aggregate_item_slots, aggregate_item_slots_conditioned, aggregate_rune_wpa
 from app.api.auth import require_auth
-from app.cache import meta_cache, pair_bundle_cache, spectral_cache
+from app.cache import (
+    champion_detail_cache,
+    champion_items_cache,
+    meta_cache,
+    metadata_cache,
+    pair_bundle_cache,
+    spectral_cache,
+)
 from app.ddragon import ddragon
 from app.storage.repository import TIER_ORDER, QueryFilters, get_repository
 
@@ -81,9 +89,11 @@ def _get_pair_bundle(
     if cached is not None:
         return cast(dict[str, Any], cached)
     f_all = _filters(start_date, end_date, tier, region, "ALL")
-    parts_summary = repo.fetch_participant_summary(f_all)
-    match_count = repo.fetch_match_count(f_all)
-    pair_all = repo.fetch_pair_stats(f_all)
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        f_parts = pool.submit(repo.fetch_participant_summary, f_all)
+        f_count = pool.submit(repo.fetch_match_count, f_all)
+        f_pairs = pool.submit(repo.fetch_pair_stats, f_all)
+        parts_summary, match_count, pair_all = f_parts.result(), f_count.result(), f_pairs.result()
     synergy_df = compute_regularized_pairs(pair_all, parts_summary, "synergy", min_games=5)
     counters_all = compute_regularized_pairs(pair_all, parts_summary, "counter", min_games=5, same_role_only=False)
     blind_details = compute_blindability_details(counters_all)
@@ -124,11 +134,42 @@ def _parse_selected_items(selected: str | None) -> dict[int, int]:
     return parsed
 
 
+def _get_champion_items(repo: Any, champion_id: int, f: QueryFilters, context: str) -> Any:
+    ctx = (context or "all").lower()
+    key = (champion_id, *_cache_key(f.start_date, f.end_date, f.tier, f.region, f.role), ctx)
+    cached = champion_items_cache.get(key)
+    if cached is not None:
+        return cached
+    items_champ = repo.fetch_item_events(f, champion_id=champion_id, context=ctx)
+    champion_items_cache.set(key, items_champ)
+    return items_champ
+
+
+def _build_role_distribution(parts_summary: Any, champion_id: int) -> list[dict[str, Any]]:
+    role_df = parts_summary[parts_summary["champion_id"] == champion_id]
+    if role_df.empty:
+        return []
+    total_games = int(role_df["games"].sum())
+    return [
+        {
+            "role": str(r["role"]).upper(),
+            "games": int(r["games"]),
+            "pick_share": round(int(r["games"]) / max(1, total_games) * 100.0, 1),
+            "win_rate": round(float(r["wins"]) / max(1, int(r["games"])) * 100.0, 2),
+        }
+        for _, r in role_df.sort_values("games", ascending=False).iterrows()
+        if int(r["games"]) > 0
+    ]
+
+
 @router.get("/filters/metadata")
 def filters_metadata() -> dict[str, Any]:
+    cached = metadata_cache.get("meta")
+    if cached is not None:
+        return cast(dict[str, Any], cached)
     repo = get_repository()
     bounds = repo.get_date_bounds()
-    return {
+    result = {
         **bounds,
         "ddragon_version": ddragon.version,
         "tiers": ["ALL", "GOLD+", "EMERALD+", "DIAMOND+", "MASTER+", *TIER_ORDER],
@@ -142,6 +183,8 @@ def filters_metadata() -> dict[str, Any]:
             {"id": "vs_healing", "label": "Vs Healing"},
         ],
     }
+    metadata_cache.set("meta", result)
+    return result
 
 
 @router.get("/meta")
@@ -159,7 +202,13 @@ def meta_overview(
 
     repo = get_repository()
     f = _filters(start_date, end_date, tier, region, role)
-    bundle = _get_pair_bundle(repo, start_date, end_date, tier, region)
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        f_bundle = pool.submit(_get_pair_bundle, repo, start_date, end_date, tier, region)
+        f_scaling = pool.submit(repo.fetch_scaling_summary, f)
+        f_mastery = pool.submit(repo.fetch_mastery_summary, f)
+        bundle = f_bundle.result()
+        scaling_summary = f_scaling.result()
+        mastery_summary = f_mastery.result()
     parts_all_summary = bundle["parts_summary"]
     if parts_all_summary.empty:
         return {"champions": [], "total_matches_sampled": 0}
@@ -172,8 +221,6 @@ def meta_overview(
     if parts_df.empty:
         return {"champions": [], "total_matches_sampled": 0}
 
-    scaling_summary = repo.fetch_scaling_summary(f)
-    mastery_summary = repo.fetch_mastery_summary(f)
     blind_details = bundle["blind_details"]
     topo = bundle["topo"]
     node_map = {n["champion_id"]: n for n in topo.get("nodes", [])}
@@ -255,7 +302,7 @@ def champion_items_conditioned(
 ) -> dict[str, Any]:
     repo = get_repository()
     parsed_selected = _parse_selected_items(selected)
-    items_champ = repo.fetch_item_events(f, champion_id=champion_id, context=context)
+    items_champ = _get_champion_items(repo, champion_id, f, context)
     slots, conditioned_matches = aggregate_item_slots_conditioned(
         items_champ,
         selected=parsed_selected or None,
@@ -278,21 +325,30 @@ def champion_detail(
     context: str = Query("all"),
     min_games: int = Query(15, ge=1, le=500),
 ) -> dict[str, Any]:
+    ctx = (context or "all").lower()
+    dkey = (champion_id, *_cache_key(f.start_date, f.end_date, f.tier, f.region, f.role), ctx, min_games)
+    cached_detail = champion_detail_cache.get(dkey)
+    if cached_detail is not None:
+        return cast(dict[str, Any], cached_detail)
+
     repo = get_repository()
+    with ThreadPoolExecutor(max_workers=5) as pool:
+        f_bundle = pool.submit(_get_pair_bundle, repo, f.start_date, f.end_date, f.tier, f.region)
+        f_parts = pool.submit(repo.fetch_participants, f, champion_id)
+        f_items = pool.submit(_get_champion_items, repo, champion_id, f, ctx)
+        f_scaling = pool.submit(repo.fetch_scaling_minutes, f, champion_id)
+        f_durations = pool.submit(repo.fetch_match_durations, f, champion_id)
+        bundle = f_bundle.result()
+        parts_champ = f_parts.result()
+        items_champ = f_items.result()
+        scaling_champ = f_scaling.result()
+        durations_champ = f_durations.result()
 
-    bundle = _get_pair_bundle(repo, f.start_date, f.end_date, f.tier, f.region)
     parts_summary = bundle["parts_summary"]
-    if parts_summary.empty:
+    if parts_summary.empty or parts_champ.empty:
         raise HTTPException(status_code=404, detail="No data found for champion with current filters")
 
-    parts_champ = repo.fetch_participants(f, champion_id=champion_id)
-    if parts_champ.empty:
-        raise HTTPException(status_code=404, detail="No data found for champion with current filters")
-
-    items_champ = repo.fetch_item_events(f, champion_id=champion_id, context=context)
-    scaling_champ = repo.fetch_scaling_minutes(f, champion_id=champion_id)
-    durations_champ = repo.fetch_match_durations(f, champion_id=champion_id)
-
+    role_distribution = _build_role_distribution(parts_summary, champion_id)
     synergy_df = bundle["synergy_df"]
     counters_all = bundle["counters_all"]
     blind_details = bundle["blind_details"]
@@ -316,7 +372,7 @@ def champion_detail(
     pick_rate = round(n_games / max(1.0, total_all_picks / 10.0) * 100.0, 2)
     primary_role = str(parts_champ["role"].mode().iloc[0]) if not parts_champ.empty else "MID"
 
-    return {
+    result: dict[str, Any] = {
         "champion": {
             **meta,
             "role": primary_role,
@@ -338,7 +394,8 @@ def champion_detail(
             "mastery_delta": mastery["mastery_delta"],
             "scaling_archetype": scaling["archetype"],
         },
-        "context": context,
+        "role_distribution": role_distribution,
+        "context": ctx,
         "item_slots": item_slots,
         "runes": runes,
         "scaling": scaling,
@@ -347,6 +404,8 @@ def champion_detail(
         "counters_strong": best_vs,
         "counters_weak": worst_vs,
     }
+    champion_detail_cache.set(dkey, result)
+    return result
 
 
 @router.get("/matchups/{champ_a}/{champ_b}")
@@ -361,7 +420,18 @@ def matchup_detail(
     repo = get_repository()
     f = _filters(start_date, end_date, tier, region, "ALL")
 
-    bundle = _get_pair_bundle(repo, start_date, end_date, tier, region)
+    with ThreadPoolExecutor(max_workers=5) as pool:
+        f_bundle = pool.submit(_get_pair_bundle, repo, start_date, end_date, tier, region)
+        f_sca = pool.submit(repo.fetch_scaling_minutes, f, champ_a)
+        f_scb = pool.submit(repo.fetch_scaling_minutes, f, champ_b)
+        f_items = pool.submit(repo.fetch_matchup_item_events, f, champ_a, champ_b)
+        f_tier = pool.submit(repo.fetch_matchup_tier_breakdown, f, champ_a, champ_b)
+        bundle = f_bundle.result()
+        scaling_a_df = f_sca.result()
+        scaling_b_df = f_scb.result()
+        matchup_items = f_items.result()
+        tier_df = f_tier.result()
+
     parts_all = bundle["parts_summary"]
     pair_all = bundle["pair_all"]
     pair_counter = pair_all[pair_all["relation"] == "counter"] if not pair_all.empty else pair_all
@@ -386,13 +456,11 @@ def matchup_detail(
     else:
         summary = {"games": 0, "win_rate": 50.0, "expected_wr": 50.0, "raw_delta": 0.0, "shrunk_delta": 0.0}
 
-    scaling_a = compute_scaling_curve(repo.fetch_scaling_minutes(f, champion_id=champ_a))
-    scaling_b = compute_scaling_curve(repo.fetch_scaling_minutes(f, champion_id=champ_b))
+    scaling_a = compute_scaling_curve(scaling_a_df)
+    scaling_b = compute_scaling_curve(scaling_b_df)
 
-    matchup_items = repo.fetch_matchup_item_events(f, champ_a, champ_b)
     item_slots = aggregate_item_slots(matchup_items, min_games=3, min_pick_share=0.05)
 
-    tier_df = repo.fetch_matchup_tier_breakdown(f, champ_a, champ_b)
     tier_rows: list[dict[str, Any]] = []
     if not tier_df.empty:
         tier_map = {str(r["avg_tier"]): r for _, r in tier_df.iterrows()}
