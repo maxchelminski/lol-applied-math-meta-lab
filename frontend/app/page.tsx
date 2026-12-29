@@ -77,8 +77,8 @@ export default function MetaPage() {
     state: { status: "loading" },
   });
   const [search, setSearch] = useState("");
-  const [minLanePct, setMinLanePct] = useState("5");
-  const [minGames, setMinGames] = useState("20");
+  const [minLanePct, setMinLanePct] = useState("2");
+  const [minGames, setMinGames] = useState("100");
   const [minPickPct, setMinPickPct] = useState("0");
   const [sortKey, setSortKey] = useState<SortKey>("win_rate");
   const [sortDir, setSortDir] = useState<"asc" | "desc">("desc");
