@@ -10,6 +10,8 @@ const CDRAGON_POSITIONS_BASE =
   "https://raw.communitydragon.org/latest/plugins/rcp-fe-lol-clash/global/default/assets/images/position-selector/positions";
 
 const ROLE_ICON_URLS: Record<string, string> = {
+  ALL: `${CDRAGON_POSITIONS_BASE}/icon-position-fill.png`,
+  FILL: `${CDRAGON_POSITIONS_BASE}/icon-position-fill.png`,
   TOP: `${CDRAGON_POSITIONS_BASE}/icon-position-top.png`,
   JUNGLE: `${CDRAGON_POSITIONS_BASE}/icon-position-jungle.png`,
   MID: `${CDRAGON_POSITIONS_BASE}/icon-position-middle.png`,

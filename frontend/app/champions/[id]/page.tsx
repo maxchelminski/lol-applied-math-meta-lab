@@ -18,10 +18,11 @@ import {
 import { ArrowLeft } from "lucide-react";
 import { FilterBar } from "@/components/FilterBar";
 import { ItemWPATable } from "@/components/ItemWPATable";
+import { RoleIcon } from "@/components/RoleIcon";
 import { RuneTreePanel } from "@/components/RuneTreePanel";
 import { apiFetch, AsyncState, buildQuery, ChampionDetailResponse, ItemSlotRow, PairRow, RoleDistributionRow } from "@/lib/api";
 import { useFilters } from "@/lib/filters";
-import { formatBlindPickTier, formatRole, formatScalingLabel, formatTeamFitTier } from "@/lib/labels";
+import { formatBlindPickTier, formatRole, formatScalingLabel, formatTeamFitTier, ROLE_LIST } from "@/lib/labels";
 
 function deltaColor(v: number): string {
   if (v >= 0.9) return "text-emerald-400";
@@ -334,6 +335,15 @@ function RoleSensitivityCard({
   );
 }
 
+function roleButtonClass(isActive: boolean, isDisabled: boolean, isTiny: boolean): string {
+  if (isActive) {
+    return "bg-emerald-500/15 ring-1 ring-emerald-400/50 text-emerald-300 shadow-[0_0_10px_rgba(52,211,153,0.18)] cursor-pointer";
+  }
+  if (isDisabled) return "opacity-30 text-zinc-500 cursor-not-allowed";
+  if (isTiny) return "opacity-60 hover:opacity-100 hover:bg-white/[0.06] text-zinc-400 hover:text-zinc-200 cursor-pointer";
+  return "hover:bg-white/[0.06] text-zinc-400 hover:text-zinc-200 cursor-pointer";
+}
+
 function RoleSelectorBar({
   roles,
   activeRole,
@@ -344,41 +354,42 @@ function RoleSelectorBar({
   onSelectRole: (role: string) => void;
 }) {
   const active = (activeRole || "ALL").toUpperCase();
-  const activeCls = "bg-emerald-500/15 text-emerald-300 ring-1 ring-emerald-500/35";
-  const idleCls = "bg-white/[0.04] text-zinc-300 ring-1 ring-white/[0.08] hover:bg-white/[0.08] hover:text-white";
+  const byRole = new Map(roles.map((r) => [r.role.toUpperCase(), r]));
+  const orderedRoles: string[] = ["ALL", ...ROLE_LIST];
+
   return (
-    <div className="flex flex-wrap items-center gap-1.5 mt-2.5 text-xs">
-      <button
-        type="button"
-        onClick={() => onSelectRole("ALL")}
-        className={`relative overflow-hidden px-2.5 py-1 rounded-md font-medium transition-colors cursor-pointer ${
-          active === "ALL" ? activeCls : idleCls
-        }`}
-      >
-        All
-      </button>
-      {roles.map((r) => {
-        const isActive = active === r.role.toUpperCase();
-        const label = formatRole(r.role);
+    <div className="inline-flex items-center gap-1 rounded-xl bg-[#07090e]/85 p-1 ring-1 ring-white/[0.08] mt-2.5">
+      {orderedRoles.map((role) => {
+        const isAll = role === "ALL";
+        const row = isAll ? undefined : byRole.get(role);
+        const games = row?.games ?? 0;
+        const share = row?.pick_share ?? 0;
+        const isActive = active === role;
+        const isDisabled = !isAll && games === 0;
+        const isTiny = !isAll && games > 0 && share < 2;
+        const label = formatRole(role);
+        const tooltip = isAll
+          ? "All Roles"
+          : row
+          ? `${label}: ${row.games.toLocaleString()} games (${row.pick_share.toFixed(1)}%) · ${row.win_rate.toFixed(1)}% WR`
+          : `${label}: No games`;
         return (
           <button
-            key={r.role}
+            key={role}
             type="button"
-            title={`${label}: ${r.games.toLocaleString()} games · ${r.win_rate.toFixed(1)}% WR`}
-            onClick={() => onSelectRole(r.role)}
-            className={`relative overflow-hidden px-2.5 py-1 rounded-md font-medium transition-colors cursor-pointer ${
-              isActive ? activeCls : idleCls
-            }`}
+            disabled={isDisabled}
+            title={tooltip}
+            onClick={() => onSelectRole(role)}
+            className={`flex flex-col items-center justify-center gap-1 rounded-lg px-2.5 py-1.5 min-w-[42px] transition-all ${roleButtonClass(
+              isActive,
+              isDisabled,
+              isTiny
+            )}`}
           >
-            <span>{label}</span>
-            <span className={`ml-1.5 font-mono tabular-nums ${isActive ? "text-emerald-200/90" : "text-zinc-400"}`}>
-              {r.pick_share.toFixed(1)}%
+            <RoleIcon role={role} size={18} />
+            <span className="font-mono tabular-nums text-[10px] leading-none">
+              {isAll ? "All" : `${share.toFixed(0)}%`}
             </span>
-            <span
-              aria-hidden="true"
-              className={`absolute bottom-0 left-0 h-[2px] ${isActive ? "bg-emerald-400" : "bg-white/25"}`}
-              style={{ width: `${Math.min(100, Math.max(4, r.pick_share))}%` }}
-            />
           </button>
         );
       })}
