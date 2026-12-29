@@ -2,10 +2,12 @@
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Calendar, ChevronLeft, ChevronRight } from "lucide-react";
+import { DATA_START_DATE } from "@/lib/filters";
 
 export interface DateRangePickerProps {
   startDate: string;
   endDate: string;
+  minDate?: string;
   onChange: (start: string, end: string) => void;
 }
 
@@ -64,6 +66,9 @@ function formatRangeLabel(startIso: string, endIso: string): string {
   const e = parseISO(endIso);
   const sStr = `${MONTHS_SHORT[s.getMonth()]} ${s.getDate()}`;
   const eStr = `${MONTHS_SHORT[e.getMonth()]} ${e.getDate()}`;
+  if (startIso === endIso) {
+    return `${sStr}, ${e.getFullYear()} · 1d`;
+  }
   const days = diffDays(startIso, endIso);
   if (s.getFullYear() === e.getFullYear()) {
     return `${sStr} – ${eStr}, ${e.getFullYear()} · ${days}d`;
@@ -89,7 +94,12 @@ const PRESETS: { id: string; label: string; days: number | null }[] = [
   { id: "all", label: "All", days: null },
 ];
 
-export function DateRangePicker({ startDate, endDate, onChange }: DateRangePickerProps) {
+export function DateRangePicker({
+  startDate,
+  endDate,
+  minDate = DATA_START_DATE,
+  onChange,
+}: DateRangePickerProps) {
   const [open, setOpen] = useState(false);
   const [viewDate, setViewDate] = useState<Date>(() => parseISO(endDate));
   const [pendingStart, setPendingStart] = useState<string | null>(null);
@@ -131,6 +141,9 @@ export function DateRangePicker({ startDate, endDate, onChange }: DateRangePicke
 
   const viewYear = viewDate.getFullYear();
   const viewMonth = viewDate.getMonth();
+  const minD = useMemo(() => parseISO(minDate), [minDate]);
+  const canGoPrev =
+    viewYear > minD.getFullYear() || (viewYear === minD.getFullYear() && viewMonth > minD.getMonth());
   const cells = useMemo(() => buildMonthGrid(viewYear, viewMonth), [viewYear, viewMonth]);
 
   const previewStart = useMemo(() => {
@@ -150,6 +163,7 @@ export function DateRangePicker({ startDate, endDate, onChange }: DateRangePicke
   const currentDays = useMemo(() => diffDays(startDate, endDate), [startDate, endDate]);
 
   const handleDayClick = (iso: string) => {
+    if (iso < minDate) return;
     if (!pendingStart) {
       setPendingStart(iso);
       setHoveredDate(iso);
@@ -157,7 +171,7 @@ export function DateRangePicker({ startDate, endDate, onChange }: DateRangePicke
     }
     const s = pendingStart <= iso ? pendingStart : iso;
     const e = pendingStart <= iso ? iso : pendingStart;
-    onChange(s, e);
+    onChange(s < minDate ? minDate : s, e);
     setPendingStart(null);
     setHoveredDate(null);
     setOpen(false);
@@ -166,21 +180,25 @@ export function DateRangePicker({ startDate, endDate, onChange }: DateRangePicke
   const handlePreset = (days: number | null) => {
     const end = new Date();
     const start = new Date();
+    let sIso: string;
     if (days === null) {
-      start.setFullYear(2024, 0, 1);
+      sIso = minDate;
     } else {
       start.setDate(end.getDate() - days);
+      const raw = toISO(start);
+      sIso = raw < minDate ? minDate : raw;
     }
-    const sIso = toISO(start);
-    const eIso = toISO(end);
+    const rawEnd = toISO(end);
+    const eIso = rawEnd < minDate ? minDate : rawEnd;
     onChange(sIso, eIso);
-    setViewDate(end);
+    setViewDate(parseISO(eIso));
     setPendingStart(null);
     setHoveredDate(null);
     setOpen(false);
   };
 
   const shiftMonth = (delta: number) => {
+    if (delta < 0 && !canGoPrev) return;
     setViewDate(new Date(viewYear, viewMonth + delta, 1));
   };
 
@@ -210,7 +228,7 @@ export function DateRangePicker({ startDate, endDate, onChange }: DateRangePicke
             </span>
             {PRESETS.map((p) => {
               const isActive =
-                p.days === null ? startDate === "2024-01-01" : currentDays === p.days;
+                p.days === null ? startDate === minDate : currentDays === p.days && startDate !== minDate;
               return (
                 <button
                   key={p.id}
@@ -233,8 +251,13 @@ export function DateRangePicker({ startDate, endDate, onChange }: DateRangePicke
             <div className="mb-2.5 flex items-center justify-between">
               <button
                 type="button"
+                disabled={!canGoPrev}
                 onClick={() => shiftMonth(-1)}
-                className="flex h-7 w-7 items-center justify-center rounded-md text-zinc-400 hover:bg-white/[0.07] hover:text-zinc-100 transition-colors cursor-pointer"
+                className={`flex h-7 w-7 items-center justify-center rounded-md transition-colors ${
+                  canGoPrev
+                    ? "text-zinc-400 hover:bg-white/[0.07] hover:text-zinc-100 cursor-pointer"
+                    : "text-zinc-700 cursor-not-allowed"
+                }`}
                 aria-label="Previous month"
               >
                 <ChevronLeft className="h-4 w-4" />
@@ -269,10 +292,11 @@ export function DateRangePicker({ startDate, endDate, onChange }: DateRangePicke
                   return <div key={`empty-${idx}`} className="h-8" />;
                 }
                 const iso = toISO(date);
-                const isStart = iso === previewStart;
-                const isEnd = iso === previewEnd;
+                const isDisabled = iso < minDate;
+                const isStart = !isDisabled && iso === previewStart;
+                const isEnd = !isDisabled && iso === previewEnd;
                 const isEndpoint = isStart || isEnd;
-                const inRange = iso > previewStart && iso < previewEnd;
+                const inRange = !isDisabled && iso > previewStart && iso < previewEnd;
 
                 return (
                   <div
@@ -289,16 +313,19 @@ export function DateRangePicker({ startDate, endDate, onChange }: DateRangePicke
                   >
                     <button
                       type="button"
+                      disabled={isDisabled}
                       onClick={() => handleDayClick(iso)}
                       onMouseEnter={() => {
-                        if (pendingStart) setHoveredDate(iso);
+                        if (pendingStart && !isDisabled) setHoveredDate(iso);
                       }}
-                      className={`flex h-7 w-7 items-center justify-center rounded-md font-mono text-[11.5px] transition-colors cursor-pointer ${
-                        isEndpoint
-                          ? "bg-emerald-500 font-semibold text-zinc-950 shadow-sm shadow-emerald-500/30"
+                      className={`flex h-7 w-7 items-center justify-center rounded-md font-mono text-[11.5px] transition-colors ${
+                        isDisabled
+                          ? "text-zinc-700 cursor-not-allowed"
+                          : isEndpoint
+                          ? "bg-emerald-500 font-semibold text-zinc-950 shadow-sm shadow-emerald-500/30 cursor-pointer"
                           : inRange
-                          ? "text-emerald-200 hover:bg-emerald-500/25"
-                          : "text-zinc-300 hover:bg-white/[0.08] hover:text-white"
+                          ? "text-emerald-200 hover:bg-emerald-500/25 cursor-pointer"
+                          : "text-zinc-300 hover:bg-white/[0.08] hover:text-white cursor-pointer"
                       }`}
                     >
                       {date.getDate()}

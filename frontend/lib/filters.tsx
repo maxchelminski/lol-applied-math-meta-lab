@@ -16,6 +16,8 @@ interface FilterContextValue {
   applyPresetDays: (days: number) => void;
 }
 
+export const DATA_START_DATE = "2026-12-28";
+
 function isoDate(d: Date): string {
   return d.toISOString().slice(0, 10);
 }
@@ -24,7 +26,12 @@ function defaultRange(days = 60): { startDate: string; endDate: string } {
   const end = new Date();
   const start = new Date();
   start.setDate(end.getDate() - days);
-  return { startDate: isoDate(start), endDate: isoDate(end) };
+  const rawStart = isoDate(start);
+  const rawEnd = isoDate(end);
+  return {
+    startDate: rawStart < DATA_START_DATE ? DATA_START_DATE : rawStart,
+    endDate: rawEnd < DATA_START_DATE ? DATA_START_DATE : rawEnd,
+  };
 }
 
 const FilterContext = createContext<FilterContextValue | null>(null);
