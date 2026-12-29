@@ -12,6 +12,21 @@ logger = logging.getLogger(__name__)
 # Curated fallback set (40 iconic champions across all 5 roles) using real Riot IDs.
 FALLBACK_VERSION = "14.24.1"
 
+# Consumables, elixirs, wards, and trinkets excluded from starting item rankings.
+EXCLUDED_STARTER_IDS: frozenset[int] = frozenset({
+    2003,  # Health Potion
+    2010,  # Total Biscuit of Everlasting Will
+    2031,  # Refillable Potion
+    2033,  # Corrupting Potion
+    2055,  # Control Ward
+    2138,  # Elixir of Iron
+    2139,  # Elixir of Sorcery
+    2140,  # Elixir of Wrath
+    3340,  # Stealth Ward
+    3363,  # Farsight Alteration
+    3364,  # Oracle Lens
+})
+
 FALLBACK_CHAMPIONS: dict[int, dict[str, Any]] = {
     266: {"id": 266, "key": "Aatrox", "name": "Aatrox", "title": "the Darkin Blade"},
     103: {"id": 103, "key": "Ahri", "name": "Ahri", "title": "the Nine-Tailed Fox"},
@@ -269,7 +284,12 @@ class DDragonClient:
                     is_ornn_base = bool(into_ids) and all(int(x) >= 7000 for x in into_ids if str(x).isdigit())
                     if "Boots" in tags and gold >= 900:
                         slot_type = "boots"
-                    elif gold <= 500 and ("Lane" in tags or "Jungle" in tags or iid in (1054, 1055, 1056, 3865)):
+                    elif (
+                        300 <= gold <= 500
+                        and "Consumable" not in tags
+                        and iid not in EXCLUDED_STARTER_IDS
+                        and ("Lane" in tags or "Jungle" in tags or iid in (1054, 1055, 1056, 3865))
+                    ):
                         slot_type = "starting"
                     elif iid == 3041 or (gold >= 2000 and (not into_ids or is_ornn_base)):
                         slot_type = "completed"

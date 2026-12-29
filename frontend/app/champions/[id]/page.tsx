@@ -148,51 +148,62 @@ function toggleSlotSelection(
 interface CurveDatum {
   x: number;
   y: number;
+  level?: number;
   avg_level?: number;
+  avg_minute?: number;
+}
+
+function buildLevelTicks(rows: CurveDatum[]): number[] {
+  if (rows.length === 0) return [];
+  const ticks: number[] = [];
+  const lastIdx = rows.length - 1;
+  for (let i = 0; i < rows.length; i += 1) {
+    const cur = rows[i];
+    if (!cur) continue;
+    const prev = ticks[ticks.length - 1];
+    if (i === 0 || i === lastIdx || prev === undefined || cur.x - prev >= 1.3) {
+      if (i === lastIdx && prev !== undefined && cur.x - prev < 1.0 && ticks.length > 1) {
+        ticks.pop();
+      }
+      ticks.push(cur.x);
+    }
+  }
+  return ticks;
 }
 
 function buildPowerCurveConfig(
   data: ChampionDetailResponse,
-  mode: "minute" | "level",
-  showRawScaling: boolean
-): { rows: CurveDatum[]; label: string; isLevel: boolean } {
+  mode: "minute" | "level"
+): { rows: CurveDatum[]; ticks?: number[]; tickLabel: (x: number) => string; isLevel: boolean } {
   const levelPoints = data.scaling.level_points ?? [];
   if (mode === "level" && levelPoints.length >= 3) {
+    const rows: CurveDatum[] = levelPoints
+      .map((p) => ({
+        x: p.avg_minute ?? p.level,
+        y: p.power_per_min,
+        level: p.level,
+        avg_minute: p.avg_minute,
+      }))
+      .sort((a, b) => a.x - b.x);
+    const labelMap = new Map(rows.map((r) => [r.x, r.level ?? r.x]));
     return {
-      rows: levelPoints.map((p) => ({ x: p.level, y: p.power_per_min })),
-      label: "Advantage Gained / min (%)",
+      rows,
+      ticks: buildLevelTicks(rows),
+      tickLabel: (x) => `Lv ${labelMap.get(x) ?? Math.round(x)}`,
       isLevel: true,
-    };
-  }
-  if (showRawScaling) {
-    return {
-      rows: data.scaling.points
-        .filter((p) => p.raw_length_delta !== null)
-        .map((p) => ({ x: p.minute, y: p.raw_length_delta ?? 0, avg_level: p.avg_level })),
-      label: "Win Rate vs 50% (by Game Length)",
-      isLevel: false,
     };
   }
   return {
     rows: data.scaling.points.map((p) => ({ x: p.minute, y: p.power_per_min, avg_level: p.avg_level })),
-    label: "Advantage Gained / min (%)",
+    tickLabel: (x) => `${x}m`,
     isLevel: false,
   };
 }
 
-function PowerCurveCard({
-  data,
-  showRawScaling,
-  setShowRawScaling,
-}: {
-  data: ChampionDetailResponse;
-  showRawScaling: boolean;
-  setShowRawScaling: (fn: (v: boolean) => boolean) => void;
-}) {
+function PowerCurveCard({ data }: { data: ChampionDetailResponse }) {
   const [xAxisMode, setXAxisMode] = useState<"minute" | "level">("level");
   const hasLevels = (data.scaling.level_points?.length ?? 0) >= 3;
-  const { rows, label, isLevel } = buildPowerCurveConfig(data, xAxisMode, showRawScaling);
-  const strokeColor = showRawScaling ? "#818cf8" : "#34d399";
+  const { rows, ticks, tickLabel, isLevel } = buildPowerCurveConfig(data, xAxisMode);
 
   return (
     <section className="surface-card p-6">
@@ -200,65 +211,63 @@ function PowerCurveCard({
         <div>
           <h2 className="text-[15px] font-semibold text-white">Power Over the Game</h2>
           <p className="text-xs text-zinc-500 mt-0.5">
-            {showRawScaling
-              ? "Simple win rate minus 50% by game length"
-              : "How fast this champion gains or loses win chance vs an average champ in their role"}
+            How fast this champion gains or loses win chance vs an average champ in their role
             {" · "}
             <span className="text-zinc-200">{formatScalingLabel(data.scaling.archetype)}</span>
           </p>
         </div>
-        <div className="flex items-center gap-2">
-          {hasLevels && !showRawScaling && (
-            <div className="inline-flex rounded-lg bg-[#07090e] ring-1 ring-white/[0.08] p-0.5 text-xs">
-              {(["minute", "level"] as const).map((m) => (
-                <button
-                  key={m}
-                  type="button"
-                  onClick={() => setXAxisMode(m)}
-                  className={`px-2 py-1 rounded-md transition-all cursor-pointer ${
-                    xAxisMode === m ? "bg-[#141824] text-white" : "text-zinc-400 hover:text-zinc-200"
-                  }`}
-                >
-                  {m === "minute" ? "By Min" : "By Level"}
-                </button>
-              ))}
-            </div>
-          )}
-          <button
-            type="button"
-            onClick={() => setShowRawScaling((v) => !v)}
-            className={`text-xs px-2.5 py-1.5 rounded-lg ring-1 transition-all cursor-pointer ${
-              showRawScaling
-                ? "ring-indigo-400/40 bg-indigo-400/10 text-indigo-300"
-                : "ring-white/[0.08] text-zinc-400 hover:text-zinc-100"
-            }`}
-          >
-            {showRawScaling ? "Show Power Gain" : "WR by Length"}
-          </button>
-        </div>
+        {hasLevels && (
+          <div className="inline-flex rounded-lg bg-[#07090e] ring-1 ring-white/[0.08] p-0.5 text-xs">
+            {(["minute", "level"] as const).map((m) => (
+              <button
+                key={m}
+                type="button"
+                onClick={() => setXAxisMode(m)}
+                className={`px-2.5 py-1 rounded-md transition-all cursor-pointer ${
+                  xAxisMode === m ? "bg-[#141824] text-white" : "text-zinc-400 hover:text-zinc-200"
+                }`}
+              >
+                {m === "minute" ? "By Min" : "By Level"}
+              </button>
+            ))}
+          </div>
+        )}
       </div>
       <div className="h-[260px] w-full">
         <ResponsiveContainer width="100%" height={260}>
           <AreaChart data={rows} margin={{ top: 10, right: 12, left: -12, bottom: 0 }}>
             <defs>
               <linearGradient id="powerCurveGrad" x1="0" y1="0" x2="0" y2="1">
-                <stop offset="5%" stopColor={strokeColor} stopOpacity={0.28} />
-                <stop offset="95%" stopColor={strokeColor} stopOpacity={0.01} />
+                <stop offset="5%" stopColor="#34d399" stopOpacity={0.28} />
+                <stop offset="95%" stopColor="#34d399" stopOpacity={0.01} />
               </linearGradient>
             </defs>
             <CartesianGrid strokeDasharray="3 3" stroke="rgba(255,255,255,0.05)" />
-            <XAxis dataKey="x" stroke="#71717a" fontSize={11} tickFormatter={(v) => (isLevel ? `Lv ${v}` : `${v}m`)} />
+            <XAxis
+              dataKey="x"
+              type="number"
+              domain={["dataMin", "dataMax"]}
+              ticks={ticks}
+              stroke="#71717a"
+              fontSize={11}
+              tickFormatter={(v) => tickLabel(Number(v))}
+            />
             <YAxis stroke="#71717a" fontSize={11} tickFormatter={(v) => `${v > 0 ? "+" : ""}${v}%`} />
             <Tooltip
               contentStyle={{ backgroundColor: "#141824", border: "1px solid rgba(255,255,255,0.1)", borderRadius: 10, fontSize: 12 }}
               labelFormatter={(val, payload) => {
-                if (isLevel) return `Level ${val}`;
                 const row = payload?.[0]?.payload as CurveDatum | undefined;
+                if (isLevel) {
+                  const lv = row?.level ?? val;
+                  return row?.avg_minute !== undefined
+                    ? `Level ${lv} · Avg ${row.avg_minute.toFixed(1)}m`
+                    : `Level ${lv}`;
+                }
                 return row?.avg_level ? `Minute ${val} · Avg Lv ${row.avg_level}` : `Minute ${val}`;
               }}
             />
             <ReferenceLine y={0} stroke="rgba(255,255,255,0.22)" label={{ value: "Even (0%)", position: "insideTopRight", fill: "#71717a", fontSize: 10 }} />
-            <Area type="monotone" dataKey="y" name={label} stroke={strokeColor} fill="url(#powerCurveGrad)" strokeWidth={2.2} />
+            <Area type="monotone" dataKey="y" name="Advantage Gained / min (%)" stroke="#34d399" fill="url(#powerCurveGrad)" strokeWidth={2.2} />
           </AreaChart>
         </ResponsiveContainer>
       </div>
@@ -525,7 +534,6 @@ export default function ChampionDetailPage() {
     () => (selectionState.champId === champId ? selectionState.items : {}),
     [selectionState, champId]
   );
-  const [showRawScaling, setShowRawScaling] = useState(false);
 
   const filterParams = {
     start_date: filters.startDate,
@@ -603,11 +611,7 @@ export default function ChampionDetailPage() {
 
             {/* 2-Column Analytical Row */}
             <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-              <PowerCurveCard
-                data={data}
-                showRawScaling={showRawScaling}
-                setShowRawScaling={setShowRawScaling}
-              />
+              <PowerCurveCard data={data} />
 
               <MasteryCurveCard data={data} />
             </div>

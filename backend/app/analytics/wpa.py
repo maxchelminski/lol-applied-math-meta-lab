@@ -19,7 +19,7 @@ import pandas as pd
 from sklearn.ensemble import HistGradientBoostingClassifier
 from sklearn.model_selection import GroupKFold
 
-from app.ddragon import STAT_SHARD_GRID, ddragon
+from app.ddragon import EXCLUDED_STARTER_IDS, STAT_SHARD_GRID, ddragon
 
 logger = logging.getLogger(__name__)
 
@@ -133,6 +133,18 @@ def train_and_score_item_wpa(item_events_df: pd.DataFrame) -> pd.DataFrame:
     return df
 
 
+def _filter_starter_items(sdf: pd.DataFrame) -> pd.DataFrame:
+    """Drop potions, biscuits, wards, and cheap consumables from starting items."""
+    item_ids = sdf["item_id"].astype(int)
+    mask = ~item_ids.isin(EXCLUDED_STARTER_IDS)
+    keep_ids = {
+        iid
+        for iid in item_ids[mask].unique().tolist()
+        if not (0 < int(ddragon.get_item(int(iid)).get("gold", 0)) < 300)
+    }
+    return sdf[item_ids.isin(keep_ids)]
+
+
 def _aggregate_single_slot(
     sdf: pd.DataFrame,
     slot_idx: int,
@@ -141,9 +153,12 @@ def _aggregate_single_slot(
     max_items_per_slot: int,
     eb_prior: float,
 ) -> dict[str, Any] | None:
+    if slot_idx == 0 and not sdf.empty:
+        sdf = _filter_starter_items(sdf)
     if sdf.empty:
         return None
     slot_total = len(sdf)
+    slot_mean_wpa = float(sdf["wpa"].mean())
     grouped = sdf.groupby("item_id", as_index=False).agg(
         games=("wpa", "count"),
         wpa_mean=("wpa", "mean"),
@@ -152,11 +167,12 @@ def _aggregate_single_slot(
         wins=("win", "sum"),
     )
     grouped["pick_rate"] = grouped["games"] / max(1, slot_total)
+    grouped["wpa_centered"] = grouped["wpa_mean"] - slot_mean_wpa
     relevant = grouped[(grouped["games"] >= effective_min_games) & (grouped["pick_rate"] >= min_pick_share)].copy()
     if relevant.empty:
         return None
 
-    relevant["wpa_shrunk"] = (relevant["games"] / (relevant["games"] + eb_prior)) * relevant["wpa_mean"]
+    relevant["wpa_shrunk"] = (relevant["games"] / (relevant["games"] + eb_prior)) * relevant["wpa_centered"]
     relevant["wpa_std"] = relevant["wpa_std"].fillna(0.05)
     relevant["ci95"] = 1.96 * relevant["wpa_std"] / np.sqrt(relevant["games"].clip(lower=1))
     relevant = relevant.sort_values("games", ascending=False).head(max_items_per_slot)
@@ -172,7 +188,7 @@ def _aggregate_single_slot(
             "games": int(r["games"]),
             "pick_rate": round(float(r["pick_rate"]) * 100.0, 2),
             "wpa": round(float(r["wpa_shrunk"]) * 100.0, 2),
-            "wpa_raw": round(float(r["wpa_mean"]) * 100.0, 2),
+            "wpa_raw": round(float(r["wpa_centered"]) * 100.0, 2),
             "initial_wp": round(float(r["initial_wp_mean"]) * 100.0, 2),
             "ci95": round(float(r["ci95"]) * 100.0, 2),
             "win_rate": round(float(r["wins"]) / max(1, int(r["games"])) * 100.0, 2),

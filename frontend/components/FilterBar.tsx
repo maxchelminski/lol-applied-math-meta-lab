@@ -8,6 +8,7 @@ import { apiFetch } from "@/lib/api";
 import { BrandIcon } from "@/components/BrandIcon";
 import { DateRangePicker } from "@/components/DateRangePicker";
 import { RankSelector } from "@/components/RankSelector";
+import { RoleIcon } from "@/components/RoleIcon";
 import { SelectMenu } from "@/components/SelectMenu";
 
 const REGION_OPTIONS = [
@@ -18,12 +19,12 @@ const REGION_OPTIONS = [
 ];
 
 const ROLES: { value: string; label: string }[] = [
-  { value: "ALL", label: "All" },
+  { value: "ALL", label: "All Roles" },
   { value: "TOP", label: "Top" },
-  { value: "JUNGLE", label: "Jng" },
+  { value: "JUNGLE", label: "Jungle" },
   { value: "MID", label: "Mid" },
   { value: "BOT", label: "Bot" },
-  { value: "SUPPORT", label: "Sup" },
+  { value: "SUPPORT", label: "Support" },
 ];
 
 export interface FilterBarProps {
@@ -104,54 +105,59 @@ export function FilterBar({ showRole = true }: FilterBarProps) {
         </div>
 
         {/* Filter strip */}
-        <div className="flex flex-wrap items-center justify-between gap-2.5 pb-3">
-          <div className="flex flex-wrap items-center gap-2">
-            <DateRangePicker
-              startDate={filters.startDate || minDate || ""}
-              endDate={filters.endDate || maxDate || ""}
-              minDate={minDate ?? undefined}
-              maxDate={maxDate ?? undefined}
-              onChange={(startDate, endDate) =>
-                setFilters((prev) => ({ ...prev, startDate, endDate }))
-              }
-            />
-
-            <RankSelector
-              value={filters.tier}
-              onChange={(tier) => setFilters((prev) => ({ ...prev, tier }))}
-            />
-
-            <SelectMenu
-              value={filters.region}
-              options={REGION_OPTIONS}
-              onChange={(region) => setFilters((prev) => ({ ...prev, region }))}
-              className="min-w-[116px]"
-            />
-          </div>
-
+        <div className="flex flex-wrap items-center gap-2 pb-3">
           {showRole && (
-            <div className="inline-flex items-center rounded-lg bg-[#0e1118] p-0.5 text-xs ring-1 ring-white/[0.08]">
+            <div className="inline-flex items-center rounded-lg bg-[#0e1118] p-0.5 gap-0.5 ring-1 ring-white/[0.08]">
               {ROLES.map((role) => {
                 const active = filters.role === role.value;
                 return (
                   <button
                     key={role.value}
                     type="button"
+                    title={role.label}
+                    aria-label={role.label}
+                    aria-pressed={active}
                     onClick={() =>
                       setFilters((prev) => ({ ...prev, role: role.value }))
                     }
-                    className={`rounded-md px-3 py-1 transition-all cursor-pointer ${
+                    className={`flex h-8 w-8 items-center justify-center rounded-md transition-all cursor-pointer ${
                       active
-                        ? "bg-white/[0.12] font-medium text-white shadow-sm"
-                        : "text-zinc-400 hover:text-zinc-100"
+                        ? "bg-emerald-500/15 ring-1 ring-emerald-400/50 shadow-[0_0_10px_rgba(52,211,153,0.16)]"
+                        : "hover:bg-white/[0.06]"
                     }`}
                   >
-                    {role.label}
+                    <RoleIcon
+                      role={role.value}
+                      size={18}
+                      className={active ? "opacity-100 brightness-125" : "opacity-50 hover:opacity-85"}
+                    />
                   </button>
                 );
               })}
             </div>
           )}
+
+          <DateRangePicker
+            startDate={filters.startDate || minDate || ""}
+            endDate={filters.endDate || maxDate || ""}
+            minDate={minDate ?? undefined}
+            maxDate={maxDate ?? undefined}
+            onChange={(startDate, endDate) =>
+              setFilters((prev) => ({ ...prev, startDate, endDate }))
+            }
+          />
+
+          <RankSelector
+            value={filters.tier}
+            onChange={(tier) => setFilters((prev) => ({ ...prev, tier }))}
+          />
+
+          <SelectMenu
+            value={filters.region}
+            options={REGION_OPTIONS}
+            onChange={(region) => setFilters((prev) => ({ ...prev, region }))}
+            className="min-w-[116px]"
+          />
         </div>
       </div>
     </header>

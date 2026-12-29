@@ -176,6 +176,16 @@ class AnalyticsRepository(ABC):
 
     def fetch_scaling_summary(self, filters: QueryFilters) -> pd.DataFrame:
         where, params = self._where_clause(filters)
+        lvl_sql = (
+            f"SELECT champion_id, role, CAST(champ_level AS {self._int_type}) AS lvl, "  # noqa: S608 - parameterized where clause + static int type
+            "COUNT(*) AS games, AVG(delta_wp_per_min) AS val_mean "
+            f"FROM {self._table('scaling_minute_scored')} "
+            f"WHERE {where} AND delta_wp_per_min != 0 AND champ_level IS NOT NULL AND champ_level > 0 "
+            "GROUP BY champion_id, role, lvl"
+        )
+        df = self._run_query(lvl_sql, params)
+        if not df.empty:
+            return df
         sql = (
             "SELECT champion_id, role, minute, COUNT(*) AS games, AVG(delta_wp_per_min) AS val_mean "  # noqa: S608 - parameterized where clause
             f"FROM {self._table('scaling_minute_scored')} WHERE {where} AND delta_wp_per_min != 0 "
@@ -198,8 +208,8 @@ class AnalyticsRepository(ABC):
     def fetch_scaling_level_agg(self, filters: QueryFilters, champion_id: int) -> pd.DataFrame:
         where, params = self._add_champ_filter(*self._where_clause(filters), "champion_id", champion_id)
         sql = (
-            f"SELECT CAST(champ_level AS {self._int_type}) AS lvl, COUNT(*) AS games, "  # noqa: S608 - parameterized where clause + static int type
-            "AVG(delta_wp_per_min) AS val_mean "
+            f"SELECT CAST(champ_level AS {self._int_type}) AS lvl, COUNT(*) AS games, "  # noqa: S608 - parameterized where clause + static int/float type
+            f"AVG(delta_wp_per_min) AS val_mean, AVG(CAST(minute AS {self._float_type})) AS avg_minute "
             f"FROM {self._table('scaling_minute_scored')} "
             f"WHERE {where} AND delta_wp_per_min != 0 AND champ_level IS NOT NULL AND champ_level > 0 "
             "GROUP BY lvl ORDER BY lvl"

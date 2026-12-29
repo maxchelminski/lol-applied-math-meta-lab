@@ -99,6 +99,7 @@ export interface ScalingPoint {
 export interface LevelScalingPoint {
   level: number;
   power_per_min: number;
+  avg_minute?: number;
   games: number;
 }
 

@@ -592,9 +592,9 @@ export default function SpectralPage() {
                           <div className="text-sm font-semibold text-white group-hover:text-emerald-300 transition-colors truncate">
                             {r.name}
                           </div>
-                          <div className="text-[11px] text-zinc-500 truncate">
-                            {r.role}
-                          </div>
+                          <span title={r.role} className="inline-flex items-center mt-0.5">
+                            <RoleIcon role={r.role} size={14} className="opacity-75" />
+                          </span>
                         </div>
                       </div>
                       <span
