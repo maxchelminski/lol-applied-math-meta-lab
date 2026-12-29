@@ -58,6 +58,7 @@ def test_auth_login_and_meta_range(client: TestClient) -> None:
     data = r.json()
     assert len(data["champions"]) >= 20
     assert data["total_matches_sampled"] > 0
+    assert all(0.0 < c["role_share"] <= 100.0 for c in data["champions"])
     assert len(pair_bundle_cache) >= 1
 
     meta_info = client.get("/api/v1/filters/metadata")

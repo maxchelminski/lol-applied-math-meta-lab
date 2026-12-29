@@ -195,6 +195,22 @@ def filters_metadata() -> dict[str, Any]:
     return result
 
 
+def _primary_role_stats(
+    parts_all_summary: Any, parts_df: Any
+) -> tuple[dict[int, str], dict[int, int], dict[int, int]]:
+    champ_totals_df = parts_all_summary.groupby("champion_id", as_index=False).agg(games=("games", "sum"))
+    champ_total_games = {int(r["champion_id"]): int(r["games"]) for _, r in champ_totals_df.iterrows()}
+    role_counts = (
+        parts_df.groupby(["champion_id", "role"], as_index=False)
+        .agg(games=("games", "sum"))
+        .sort_values("games", ascending=False)
+        .drop_duplicates("champion_id")
+    )
+    primary_role = {int(r["champion_id"]): str(r["role"]) for _, r in role_counts.iterrows()}
+    primary_role_games = {int(r["champion_id"]): int(r["games"]) for _, r in role_counts.iterrows()}
+    return primary_role, primary_role_games, champ_total_games
+
+
 @router.get("/meta")
 def meta_overview(
     start_date: str | None = Query(None),
@@ -253,19 +269,14 @@ def meta_overview(
     grouped["kills"] = grouped["kw"] / grouped["games"].clip(lower=1)
     grouped["deaths"] = grouped["dw"] / grouped["games"].clip(lower=1)
     grouped["assists"] = grouped["aw"] / grouped["games"].clip(lower=1)
-    role_counts = (
-        parts_df.groupby(["champion_id", "role"], as_index=False)
-        .agg(games=("games", "sum"))
-        .sort_values("games", ascending=False)
-        .drop_duplicates("champion_id")
-    )
-    primary_role = {int(r["champion_id"]): str(r["role"]) for _, r in role_counts.iterrows()}
+    primary_role, primary_role_games, champ_total_games = _primary_role_stats(parts_all_summary, parts_df)
 
     champs_out: list[dict[str, Any]] = []
     for _, r in grouped.iterrows():
         cid = int(r["champion_id"])
         meta = ddragon.get_champion(cid)
         n_games = int(r["games"])
+        role_share = round(primary_role_games.get(cid, n_games) / max(1, champ_total_games.get(cid, n_games)) * 100.0, 2)
         wr = float(r["wins"]) / max(1, n_games) * 100.0
         pick_rate = (n_games / max(1.0, total_picks / 10.0)) * 100.0
         sc = scaling_map.get(cid, {"archetype": "Flat", "slope": 0.0, "sparkline": []})
@@ -276,6 +287,7 @@ def meta_overview(
             "name": meta["name"],
             "icon_url": meta["icon_url"],
             "role": primary_role.get(cid, "MID"),
+            "role_share": role_share,
             "games": n_games,
             "win_rate": round(wr, 2),
             "pick_rate": round(pick_rate, 2),

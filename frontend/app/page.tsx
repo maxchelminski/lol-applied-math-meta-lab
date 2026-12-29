@@ -4,6 +4,7 @@ import { useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import { ArrowUpDown, Search } from "lucide-react";
 import { FilterBar } from "@/components/FilterBar";
+import { RoleIcon } from "@/components/RoleIcon";
 import { Sparkline } from "@/components/Sparkline";
 import { apiFetch, AsyncState, buildQuery, ChampionMetaRow } from "@/lib/api";
 import { useFilters } from "@/lib/filters";
@@ -140,8 +141,8 @@ export default function MetaPage() {
                 <th className="px-5 py-3.5 text-left text-[11px] font-medium uppercase tracking-wider text-zinc-500">
                   Champion
                 </th>
-                <th className="px-3 py-3.5 text-left text-[11px] font-medium uppercase tracking-wider text-zinc-500">
-                  Role
+                <th className="px-3 py-3.5 text-center text-[11px] font-medium uppercase tracking-wider text-zinc-500">
+                  Lane
                 </th>
                 {renderSortHeader("Win Rate", "win_rate")}
                 {renderSortHeader("Pick %", "pick_rate")}
@@ -219,10 +220,18 @@ export default function MetaPage() {
                         </div>
                       </Link>
                     </td>
-                    <td className="px-2 py-3">
-                      <span className="inline-block px-2 py-0.5 rounded-md text-[11px] font-medium bg-white/[0.04] text-zinc-300 ring-1 ring-white/[0.07]">
-                        {formatRole(c.role)}
-                      </span>
+                    <td className="px-2 py-2.5 text-center">
+                      <div
+                        title={`${formatRole(c.role)}${c.role_share !== undefined ? ` · ${c.role_share.toFixed(1)}% of games` : ""}`}
+                        className="inline-flex flex-col items-center gap-0.5"
+                      >
+                        <RoleIcon role={c.role} size={20} />
+                        {c.role_share !== undefined && (
+                          <span className="font-mono tabular-nums text-[10.5px] text-zinc-400 leading-none">
+                            {c.role_share.toFixed(2)}
+                          </span>
+                        )}
+                      </div>
                     </td>
                     <td
                       className={`px-2.5 py-3 text-right font-mono tabular-nums font-semibold ${

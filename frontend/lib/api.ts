@@ -12,6 +12,7 @@ export interface ChampionMetaRow {
   name: string;
   icon_url: string;
   role: string;
+  role_share?: number;
   games: number;
   win_rate: number;
   pick_rate: number;
@@ -114,6 +115,7 @@ export interface PairRow {
 
 export interface RoleDistributionRow {
   role: string;
+  role_share?: number;
   games: number;
   pick_share: number;
   win_rate: number;
