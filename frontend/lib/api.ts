@@ -208,9 +208,37 @@ export interface DraftRecommendation {
 }
 
 const CLIENT_CACHE_TTL_MS = 120_000;
+const SESSION_CACHE_TTL_MS = 900_000;
 const CLIENT_CACHE_MAX = 100;
+const SESSION_PREFIX = "lml_cache:";
 const getCache = new Map<string, { expiresAt: number; data: unknown }>();
 const inFlightGets = new Map<string, Promise<unknown>>();
+
+export function readSessionCache<T>(path: string): T | null {
+  if (typeof window === "undefined") return null;
+  try {
+    const raw = window.sessionStorage.getItem(`${SESSION_PREFIX}${path}`);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as { ts?: number; data?: unknown };
+    if (typeof parsed.ts !== "number" || Date.now() - parsed.ts > SESSION_CACHE_TTL_MS) {
+      window.sessionStorage.removeItem(`${SESSION_PREFIX}${path}`);
+      return null;
+    }
+    return parsed.data as T;
+  } catch {
+    return null;
+  }
+}
+
+function writeSessionCache(path: string, data: unknown): void {
+  if (typeof window === "undefined") return;
+  if (!path.startsWith("/api/v1/meta") && path !== "/api/v1/filters/metadata") return;
+  try {
+    window.sessionStorage.setItem(`${SESSION_PREFIX}${path}`, JSON.stringify({ ts: Date.now(), data }));
+  } catch {
+    // Ignore storage quota / privacy mode errors
+  }
+}
 
 function readClientCache<T>(key: string): { hit: true; value: T } | { hit: false } {
   const entry = getCache.get(key);
@@ -231,6 +259,7 @@ function writeClientCache(key: string, data: unknown): void {
     const oldest = getCache.keys().next().value;
     if (oldest !== undefined) getCache.delete(oldest);
   }
+  writeSessionCache(key, data);
 }
 
 async function rawFetchJson<T>(path: string, init?: RequestInit): Promise<T> {

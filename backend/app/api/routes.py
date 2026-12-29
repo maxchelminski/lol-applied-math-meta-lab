@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from typing import Annotated, Any, cast
 
@@ -21,10 +22,13 @@ from app.api.auth import require_auth
 from app.cache import (
     champion_detail_cache,
     champion_items_cache,
+    get_inflight_lock,
     meta_cache,
     metadata_cache,
     pair_bundle_cache,
+    read_gcs_snapshot,
     spectral_cache,
+    write_gcs_snapshot_async,
 )
 from app.ddragon import ddragon
 from app.storage.repository import TIER_ORDER, QueryFilters, get_repository
@@ -88,37 +92,41 @@ def _get_pair_bundle(
     cached = pair_bundle_cache.get(key)
     if cached is not None:
         return cast(dict[str, Any], cached)
-    f_all = _filters(start_date, end_date, tier, region, "ALL")
-    with ThreadPoolExecutor(max_workers=5) as pool:
-        f_parts = pool.submit(repo.fetch_participant_summary, f_all)
-        f_count = pool.submit(repo.fetch_match_count, f_all)
-        f_pairs = pool.submit(repo.fetch_pair_stats, f_all, None, None, 5)
-        f_scaling = pool.submit(repo.fetch_scaling_summary, f_all)
-        f_mastery = pool.submit(repo.fetch_mastery_summary, f_all)
-        parts_summary = f_parts.result()
-        match_count = f_count.result()
-        pair_all = f_pairs.result()
-        scaling_summary = f_scaling.result()
-        mastery_summary = f_mastery.result()
-    synergy_df = compute_regularized_pairs(pair_all, parts_summary, "synergy", min_games=5)
-    counters_all = compute_regularized_pairs(pair_all, parts_summary, "counter", min_games=5, same_role_only=False)
-    blind_details = compute_blindability_details(counters_all)
-    blind_map = {k: v["blindability"] for k, v in blind_details.items()}
-    topo = compute_spectral_topology(synergy_df, counters_all, parts_summary, blind_map)
-    bundle = {
-        "parts_summary": parts_summary,
-        "total_matches": match_count,
-        "pair_all": pair_all,
-        "scaling_summary": scaling_summary,
-        "mastery_summary": mastery_summary,
-        "synergy_df": synergy_df,
-        "counters_all": counters_all,
-        "blind_details": blind_details,
-        "blind_map": blind_map,
-        "topo": topo,
-    }
-    pair_bundle_cache.set(key, bundle)
-    return bundle
+    with get_inflight_lock(("bundle", key)):
+        cached = pair_bundle_cache.get(key)
+        if cached is not None:
+            return cast(dict[str, Any], cached)
+        f_all = _filters(start_date, end_date, tier, region, "ALL")
+        with ThreadPoolExecutor(max_workers=5) as pool:
+            f_parts = pool.submit(repo.fetch_participant_summary, f_all)
+            f_count = pool.submit(repo.fetch_match_count, f_all)
+            f_pairs = pool.submit(repo.fetch_pair_stats, f_all, None, None, 5)
+            f_scaling = pool.submit(repo.fetch_scaling_summary, f_all)
+            f_mastery = pool.submit(repo.fetch_mastery_summary, f_all)
+            parts_summary = f_parts.result()
+            match_count = f_count.result()
+            pair_all = f_pairs.result()
+            scaling_summary = f_scaling.result()
+            mastery_summary = f_mastery.result()
+        synergy_df = compute_regularized_pairs(pair_all, parts_summary, "synergy", min_games=5)
+        counters_all = compute_regularized_pairs(pair_all, parts_summary, "counter", min_games=5, same_role_only=False)
+        blind_details = compute_blindability_details(counters_all)
+        blind_map = {k: v["blindability"] for k, v in blind_details.items()}
+        topo = compute_spectral_topology(synergy_df, counters_all, parts_summary, blind_map)
+        bundle = {
+            "parts_summary": parts_summary,
+            "total_matches": match_count,
+            "pair_all": pair_all,
+            "scaling_summary": scaling_summary,
+            "mastery_summary": mastery_summary,
+            "synergy_df": synergy_df,
+            "counters_all": counters_all,
+            "blind_details": blind_details,
+            "blind_map": blind_map,
+            "topo": topo,
+        }
+        pair_bundle_cache.set(key, bundle)
+        return bundle
 
 
 def _parse_selected_items(selected: str | None) -> dict[int, int]:
@@ -170,14 +178,10 @@ def _build_role_distribution(parts_summary: Any, champion_id: int) -> list[dict[
     ]
 
 
-@router.get("/filters/metadata")
-def filters_metadata() -> dict[str, Any]:
-    cached = metadata_cache.get("meta")
-    if cached is not None:
-        return cast(dict[str, Any], cached)
+def _refresh_metadata_fresh() -> dict[str, Any]:
     repo = get_repository()
     bounds = repo.get_date_bounds()
-    result = {
+    result: dict[str, Any] = {
         **bounds,
         "ddragon_version": ddragon.version,
         "tiers": ["ALL", "GOLD+", "EMERALD+", "DIAMOND+", "MASTER+", *TIER_ORDER],
@@ -192,7 +196,22 @@ def filters_metadata() -> dict[str, Any]:
         ],
     }
     metadata_cache.set("meta", result)
+    write_gcs_snapshot_async("filters_metadata.json", result)
     return result
+
+
+@router.get("/filters/metadata")
+def filters_metadata() -> dict[str, Any]:
+    cached = metadata_cache.get("meta")
+    if cached is not None:
+        return cast(dict[str, Any], cached)
+    snap, age = read_gcs_snapshot("filters_metadata.json")
+    if snap is not None and age < 7200.0:
+        metadata_cache.set("meta", snap)
+        if age > 900.0:
+            threading.Thread(target=_refresh_metadata_fresh, daemon=True).start()
+        return snap
+    return _refresh_metadata_fresh()
 
 
 def _primary_role_stats(
@@ -211,6 +230,18 @@ def _primary_role_stats(
     return primary_role, primary_role_games, champ_total_games
 
 
+def _is_default_meta(
+    start_date: str | None, end_date: str | None, tier: str | None, region: str | None, role: str | None
+) -> bool:
+    return (
+        not start_date
+        and not end_date
+        and (tier or "ALL").upper() == "ALL"
+        and (region or "ALL").upper() == "ALL"
+        and (role or "ALL").upper() == "ALL"
+    )
+
+
 @router.get("/meta")
 def meta_overview(
     start_date: str | None = Query(None),
@@ -223,7 +254,30 @@ def meta_overview(
     cached_meta = meta_cache.get(mkey)
     if cached_meta is not None:
         return cast(dict[str, Any], cached_meta)
+    is_default = _is_default_meta(start_date, end_date, tier, region, role)
+    if is_default:
+        snap, age = read_gcs_snapshot("meta_default.json")
+        if snap is not None and age < 3600.0:
+            meta_cache.set(mkey, snap)
+            if age > 1200.0:
+                threading.Thread(
+                    target=_compute_meta_overview,
+                    args=(start_date, end_date, tier, region, role, mkey, True),
+                    daemon=True,
+                ).start()
+            return snap
+    return _compute_meta_overview(start_date, end_date, tier, region, role, mkey, is_default)
 
+
+def _compute_meta_overview(
+    start_date: str | None,
+    end_date: str | None,
+    tier: str | None,
+    region: str | None,
+    role: str | None,
+    mkey: tuple[str, str, str, str, str],
+    save_snapshot: bool,
+) -> dict[str, Any]:
     repo = get_repository()
     f = _filters(start_date, end_date, tier, region, role)
     bundle = _get_pair_bundle(repo, start_date, end_date, tier, region)
@@ -309,6 +363,8 @@ def meta_overview(
         "total_matches_sampled": approx_matches,
     }
     meta_cache.set(mkey, result)
+    if save_snapshot:
+        write_gcs_snapshot_async("meta_default.json", result)
     return result
 
 

@@ -6,7 +6,7 @@ import { ArrowUpDown, Search } from "lucide-react";
 import { FilterBar } from "@/components/FilterBar";
 import { RoleIcon } from "@/components/RoleIcon";
 import { Sparkline } from "@/components/Sparkline";
-import { apiFetch, AsyncState, buildQuery, ChampionMetaRow } from "@/lib/api";
+import { apiFetch, AsyncState, buildQuery, ChampionMetaRow, readSessionCache } from "@/lib/api";
 import { useFilters } from "@/lib/filters";
 import { formatBlindPickTier, formatRole, formatScalingLabel, formatTeamFitTier } from "@/lib/labels";
 
@@ -85,12 +85,19 @@ export default function MetaPage() {
 
   useEffect(() => {
     let active = true;
-    apiFetch<MetaPayload>(`/api/v1/meta${q}`)
+    const path = `/api/v1/meta${q}`;
+    const snap = readSessionCache<MetaPayload>(path);
+    if (snap) {
+      void Promise.resolve().then(() => {
+        if (active) setReq({ key: q, state: { status: "ready", data: snap } });
+      });
+    }
+    apiFetch<MetaPayload>(path)
       .then((data) => {
         if (active) setReq({ key: q, state: { status: "ready", data } });
       })
       .catch((err: unknown) => {
-        if (active) setReq({ key: q, state: { status: "error", error: err instanceof Error ? err.message : "Failed to load" } });
+        if (active && !snap) setReq({ key: q, state: { status: "error", error: err instanceof Error ? err.message : "Failed to load" } });
       });
     return () => {
       active = false;
