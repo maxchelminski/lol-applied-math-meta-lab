@@ -21,7 +21,7 @@ import { ItemWPATable } from "@/components/ItemWPATable";
 import { RuneTreePanel } from "@/components/RuneTreePanel";
 import { apiFetch, AsyncState, buildQuery, ChampionDetailResponse, ItemSlotRow, PairRow, RoleDistributionRow } from "@/lib/api";
 import { useFilters } from "@/lib/filters";
-import { formatRole, formatScalingLabel } from "@/lib/labels";
+import { formatBlindPickTier, formatRole, formatScalingLabel, formatTeamFitTier } from "@/lib/labels";
 
 function deltaColor(v: number): string {
   if (v >= 0.9) return "text-emerald-400";
@@ -386,6 +386,42 @@ function RoleSelectorBar({
   );
 }
 
+type HeroKpi = { label: string; value: string; cls: string; sub?: string; title?: string };
+
+function buildHeroKpis(c: ChampionDetailResponse["champion"]): HeroKpi[] {
+  const blindTier = c.blindability === null ? null : formatBlindPickTier(c.blindability);
+  const fitTier = formatTeamFitTier(c.centrality);
+  return [
+    { label: "Win Rate", value: `${c.win_rate.toFixed(2)}%`, cls: c.win_rate >= 50 ? "text-emerald-400" : "text-rose-400" },
+    {
+      label: "Blind Pick",
+      value: c.blindability === null ? "—" : `${c.blindability.toFixed(0)}/100`,
+      sub: blindTier ? blindTier.label : "Low sample",
+      cls: blindTier ? blindTier.cls : "text-zinc-500",
+      title: "Chance an enemy team has no hard counter (≥3% WR drop) to this champ (0–100). Higher = safer to pick early.",
+    },
+    {
+      label: "Matchup Swing",
+      value: c.true_spread_pct === null ? "—" : `${c.true_spread_pct.toFixed(2)}%`,
+      sub: c.true_spread_pct === null ? "Low sample" : "WR spread",
+      cls: c.true_spread_pct === null ? "text-zinc-500" : "text-white",
+      title: "How much win rate swings across matchups (lower = more consistent)",
+    },
+    {
+      label: "Team Fit",
+      value: `${c.centrality.toFixed(0)}/100`,
+      sub: fitTier.label,
+      cls: fitTier.cls,
+      title: "How flexibly this champ works across different team comps (0–100). Higher = fits more allies.",
+    },
+    {
+      label: "Mastery Gain",
+      value: c.mastery_delta === null ? "—" : `${c.mastery_delta >= 0 ? "+" : ""}${c.mastery_delta.toFixed(1)}%`,
+      cls: c.mastery_delta === null ? "text-zinc-500" : c.mastery_delta >= 0 ? "text-emerald-300" : "text-rose-300",
+    },
+  ];
+}
+
 function ChampionHero({
   data,
   activeRole,
@@ -396,32 +432,7 @@ function ChampionHero({
   onSelectRole: (role: string) => void;
 }) {
   const c = data.champion;
-  const kpis: { label: string; value: string; cls: string; title?: string }[] = [
-    { label: "Win Rate", value: `${c.win_rate.toFixed(2)}%`, cls: c.win_rate >= 50 ? "text-emerald-400" : "text-rose-400" },
-    {
-      label: "Safe Blind Pick",
-      value: c.blindability === null ? "—" : `${c.blindability.toFixed(0)}`,
-      cls: c.blindability === null ? "text-zinc-500" : c.blindability >= 60 ? "text-emerald-400" : c.blindability <= 30 ? "text-amber-300" : "text-zinc-100",
-      title: "Chance you avoid facing a strong counter in any enemy role (shows — until enough games are collected)",
-    },
-    {
-      label: "Matchup Swing",
-      value: c.true_spread_pct === null ? "—" : `${c.true_spread_pct.toFixed(2)}%`,
-      cls: c.true_spread_pct === null ? "text-zinc-500" : "text-white",
-      title: "How much win rate swings across matchups (lower = more consistent)",
-    },
-    {
-      label: "Team Fit",
-      value: c.centrality.toFixed(0),
-      cls: "text-indigo-300",
-      title: "How many strong team comps this champion fits into (0–100)",
-    },
-    {
-      label: "Mastery Gain",
-      value: c.mastery_delta === null ? "—" : `${c.mastery_delta >= 0 ? "+" : ""}${c.mastery_delta.toFixed(1)}%`,
-      cls: c.mastery_delta === null ? "text-zinc-500" : c.mastery_delta >= 0 ? "text-emerald-300" : "text-rose-300",
-    },
-  ];
+  const kpis = buildHeroKpis(c);
   return (
     <section className="surface-card relative overflow-hidden">
       {c.key && (
@@ -464,6 +475,7 @@ function ChampionHero({
                 {kpi.label === "True Spread σ" ? <>True Spread <span className="normal-case">σ</span></> : kpi.label}
               </div>
               <div className={`text-lg font-mono tabular-nums font-semibold mt-1 ${kpi.cls}`}>{kpi.value}</div>
+              {kpi.sub && <div className="text-[10px] text-zinc-500 mt-0.5 whitespace-nowrap">{kpi.sub}</div>}
             </div>
           ))}
         </div>

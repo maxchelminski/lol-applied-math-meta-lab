@@ -188,6 +188,130 @@ function StatShardGridView({ rows }: { rows: StatShardRow[] }) {
   );
 }
 
+function formatCount(n: number): string {
+  if (n >= 1000) {
+    const k = n / 1000;
+    return `${k >= 100 ? k.toFixed(0) : k.toFixed(1)}K`;
+  }
+  return n.toLocaleString();
+}
+
+function SegmentBar({ filled, colorClass }: { filled: number; colorClass: string }) {
+  return (
+    <div className="flex items-center gap-[3px]">
+      {[0, 1, 2, 3, 4].map((idx) => (
+        <span
+          key={idx}
+          className={`h-[4px] w-[10px] rounded-[1px] ${idx < filled ? colorClass : "bg-white/[0.08]"}`}
+        />
+      ))}
+    </div>
+  );
+}
+
+interface KeystoneRow extends RuneNodeStat {
+  treeId: number;
+  treeName: string;
+}
+
+function collectKeystoneRows(primaryTrees: RuneTreeGrid[]): KeystoneRow[] {
+  const rows: KeystoneRow[] = [];
+  for (const tree of primaryTrees) {
+    const keystones = tree.slots[0] ?? [];
+    for (const ks of keystones) {
+      if (ks.games > 0) rows.push({ ...ks, treeId: tree.id, treeName: tree.name });
+    }
+  }
+  return rows;
+}
+
+function KeystoneSummaryTable({
+  primaryTrees,
+  activePrimaryId,
+  onSelectTree,
+}: {
+  primaryTrees: RuneTreeGrid[];
+  activePrimaryId: number;
+  onSelectTree: (treeId: number) => void;
+}) {
+  const [sortBy, setSortBy] = useState<"wpa" | "games">("wpa");
+  const rows = collectKeystoneRows(primaryTrees);
+  if (rows.length === 0) return null;
+
+  const maxGames = Math.max(1, ...rows.map((r) => r.games));
+  const maxAbsWpa = Math.max(0.5, ...rows.map((r) => Math.abs(r.wpa)));
+  const sorted = [...rows].sort((a, b) => (sortBy === "wpa" ? b.wpa - a.wpa : b.games - a.games));
+
+  return (
+    <div className="rounded-xl bg-[#07090e]/60 border border-white/[0.06] overflow-hidden">
+      <div className="grid grid-cols-[1fr_104px_92px] items-center px-4 py-2.5 border-b border-white/[0.06] text-[11px] font-medium uppercase tracking-wider text-zinc-500">
+        <span>Keystone</span>
+        <button
+          type="button"
+          onClick={() => setSortBy("wpa")}
+          className={`text-right cursor-pointer transition-colors hover:text-zinc-200 ${sortBy === "wpa" ? "text-emerald-400" : ""}`}
+        >
+          {sortBy === "wpa" ? "▾ " : ""}WPA
+        </button>
+        <button
+          type="button"
+          onClick={() => setSortBy("games")}
+          className={`text-right cursor-pointer transition-colors hover:text-zinc-200 ${sortBy === "games" ? "text-emerald-400" : ""}`}
+        >
+          {sortBy === "games" ? "▾ " : ""}Picks
+        </button>
+      </div>
+      <div className="divide-y divide-white/[0.04]">
+        {sorted.map((r) => {
+          const isActiveTree = r.treeId === activePrimaryId;
+          const isLow = r.status === "low_sample";
+          const wpaSegments = Math.max(1, Math.min(5, Math.round((Math.abs(r.wpa) / maxAbsWpa) * 5)));
+          const pickSegments = Math.max(1, Math.min(5, Math.round((r.games / maxGames) * 5)));
+          const positive = r.wpa >= 0;
+          return (
+            <button
+              key={r.id}
+              type="button"
+              onClick={() => onSelectTree(r.treeId)}
+              title={`${runeTooltip(r)} · Click to view ${r.treeName} tree`}
+              className={`w-full grid grid-cols-[1fr_104px_92px] items-center px-4 py-2 text-left transition-colors cursor-pointer ${
+                isActiveTree ? "bg-white/[0.04]" : "hover:bg-white/[0.025]"
+              } ${isLow ? "opacity-55" : ""}`}
+            >
+              <span className="flex items-center gap-3 min-w-0">
+                {r.icon_url ? (
+                  <img
+                    src={r.icon_url}
+                    alt={r.name}
+                    className="w-8 h-8 rounded-lg bg-[#0e1118] ring-1 ring-white/10 object-contain shrink-0"
+                  />
+                ) : (
+                  <span className="w-8 h-8 rounded-lg bg-[#0e1118] ring-1 ring-white/10 flex items-center justify-center text-[10px] font-semibold text-zinc-300 shrink-0">
+                    {r.name.slice(0, 2)}
+                  </span>
+                )}
+                <span className="text-[13px] font-medium text-zinc-100 truncate">{r.name}</span>
+              </span>
+              <span className="flex flex-col items-end gap-1">
+                <span className={`text-[12px] font-mono tabular-nums font-semibold leading-none ${positive ? "text-emerald-400" : "text-rose-400"}`}>
+                  {formatWpa(r.wpa)}
+                </span>
+                <SegmentBar filled={wpaSegments} colorClass={positive ? "bg-emerald-400" : "bg-rose-400"} />
+              </span>
+              <span className="flex flex-col items-end gap-1">
+                <span className="text-[12px] font-mono tabular-nums text-zinc-200 leading-none">
+                  {formatCount(r.games)}
+                </span>
+                <SegmentBar filled={pickSegments} colorClass="bg-zinc-200" />
+              </span>
+            </button>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
 export function RuneTreePanel({
   champId,
   primaryTrees,
@@ -235,6 +359,12 @@ export function RuneTreePanel({
           Win-rate difference vs this champion&apos;s baseline. Select a tree to compare every rune in place.
         </p>
       </div>
+
+      <KeystoneSummaryTable
+        primaryTrees={primaryTrees}
+        activePrimaryId={activePrimaryId}
+        onSelectTree={handleSelectPrimary}
+      />
 
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
         {/* Primary Tree */}

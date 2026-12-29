@@ -7,7 +7,7 @@ import { FilterBar } from "@/components/FilterBar";
 import { Sparkline } from "@/components/Sparkline";
 import { apiFetch, AsyncState, buildQuery, ChampionMetaRow } from "@/lib/api";
 import { useFilters } from "@/lib/filters";
-import { formatRole, formatScalingLabel } from "@/lib/labels";
+import { formatBlindPickTier, formatRole, formatScalingLabel, formatTeamFitTier } from "@/lib/labels";
 
 type SortKey =
   | "win_rate"
@@ -146,9 +146,9 @@ export default function MetaPage() {
                 {renderSortHeader("Win Rate", "win_rate")}
                 {renderSortHeader("Pick %", "pick_rate")}
                 {renderSortHeader(
-                  "Safe Blind Pick",
+                  "Blind Pick",
                   "blindability",
-                  "Chance you avoid facing a strong counter in any enemy role (0–100). Shows — until enough games are collected."
+                  "Chance an enemy team has no hard counter (≥3% WR drop) to this champ (0–100). Higher = safer to pick early."
                 )}
                 <th
                   title="How much this champion's win rate swings across matchups (lower = more consistent)"
@@ -170,7 +170,7 @@ export default function MetaPage() {
                 {renderSortHeader(
                   "Team Fit",
                   "centrality",
-                  "How many strong team comps this champion fits into (0–100)."
+                  "How flexibly this champ works across different team comps (0–100). Higher = fits more allies."
                 )}
                 {renderSortHeader("Mastery Gain", "mastery_delta")}
                 {renderSortHeader("Games", "games")}
@@ -239,22 +239,17 @@ export default function MetaPage() {
                       {c.blindability === null ? (
                         <span className="font-mono text-zinc-600" title="Low sample">—</span>
                       ) : (
-                        <div className="flex flex-col items-end gap-0.5">
-                          <span
-                            className={`font-mono tabular-nums font-semibold leading-none ${
-                              c.blindability >= 60
-                                ? "text-emerald-400"
-                                : c.blindability <= 30
-                                ? "text-amber-300"
-                                : "text-zinc-200"
-                            }`}
-                          >
-                            {c.blindability.toFixed(0)}
-                          </span>
-                          <span className="font-mono tabular-nums text-[10px] text-zinc-500 leading-none">
-                            {c.blindability <= 30 ? "Counterpick" : `${(c.counter_risk_pct ?? 0).toFixed(0)}% risk`}
-                          </span>
-                        </div>
+                        (() => {
+                          const tier = formatBlindPickTier(c.blindability);
+                          return (
+                            <div className="flex flex-col items-end gap-0.5">
+                              <span className={`font-mono tabular-nums font-semibold leading-none ${tier.cls}`}>
+                                {c.blindability.toFixed(0)}/100
+                              </span>
+                              <span className="text-[10px] text-zinc-500 leading-none">{tier.label}</span>
+                            </div>
+                          );
+                        })()
                       )}
                     </td>
                     <td className="px-2.5 py-3 text-right font-mono tabular-nums text-zinc-400">
@@ -272,8 +267,20 @@ export default function MetaPage() {
                         </span>
                       </div>
                     </td>
-                    <td className="px-2.5 py-3 text-right font-mono tabular-nums text-zinc-300">
-                      {c.centrality.toFixed(0)}
+                    <td className="px-2.5 py-3 text-right">
+                      {(() => {
+                        const fit = formatTeamFitTier(c.centrality);
+                        return (
+                          <div className="flex flex-col items-end gap-0.5">
+                            <span className={`font-mono tabular-nums font-semibold leading-none ${fit.cls}`}>
+                              {c.centrality.toFixed(0)}/100
+                            </span>
+                            <span className="text-[10px] text-zinc-500 leading-none whitespace-nowrap">
+                              {fit.label}
+                            </span>
+                          </div>
+                        );
+                      })()}
                     </td>
                     <td className="px-2.5 py-3 text-right font-mono tabular-nums">
                       {c.mastery_delta === null ? (

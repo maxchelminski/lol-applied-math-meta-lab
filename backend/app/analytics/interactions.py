@@ -20,7 +20,6 @@ from scipy.stats import norm
 
 from app.ddragon import ddragon
 
-ROLE_POOL_SIZES: dict[str, int] = {"TOP": 6, "JUNGLE": 6, "MID": 7, "BOT": 5, "SUPPORT": 7}
 ALL_ROLES = ["TOP", "JUNGLE", "MID", "BOT", "SUPPORT"]
 MIN_ROLE_GAMES_FOR_SPREAD = 40
 MIN_TOTAL_GAMES_FOR_BLIND = 150
@@ -129,7 +128,7 @@ def _true_spread_from_frame(sub_df: pd.DataFrame) -> float | None:
 
 def compute_blindability_details(
     counters_all_roles_df: pd.DataFrame,
-    counter_threshold: float = 0.02,
+    counter_threshold: float = 0.03,
 ) -> dict[int, dict[str, Any]]:
     """Compute gated 5-role cross-lane counter risk and total true spread per champion."""
     if counters_all_roles_df.empty:
@@ -152,7 +151,7 @@ def compute_blindability_details(
             valid_sigmas.append(sigma)
             if sigma > 0.0005:
                 p_ctr_r = float(norm.cdf(-counter_threshold / sigma))
-                p_not_countered *= (1.0 - p_ctr_r) ** ROLE_POOL_SIZES[role]
+                p_not_countered *= 1.0 - p_ctr_r
 
         if has_sufficient and valid_sigmas:
             counter_risk = round((1.0 - p_not_countered) * 100.0, 1)
