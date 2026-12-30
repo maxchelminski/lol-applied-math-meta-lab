@@ -15,7 +15,7 @@ import {
   XAxis,
   YAxis,
 } from "recharts";
-import { ArrowLeft } from "lucide-react";
+import { ArrowLeft, Loader2 } from "lucide-react";
 import { FilterBar } from "@/components/FilterBar";
 import { ItemWPATable } from "@/components/ItemWPATable";
 import { RoleIcon } from "@/components/RoleIcon";
@@ -564,13 +564,21 @@ export default function ChampionDetailPage() {
     <div className="min-h-screen bg-[#07090e]">
       <FilterBar />
       <main className="max-w-[1380px] mx-auto px-5 sm:px-8 py-7 space-y-6">
-        <Link
-          href="/"
-          className="inline-flex items-center gap-1.5 text-xs font-medium text-zinc-400 hover:text-white transition-colors"
-        >
-          <ArrowLeft className="w-3.5 h-3.5" />
-          All Champions
-        </Link>
+        <div className="flex items-center gap-3">
+          <Link
+            href="/"
+            className="inline-flex items-center gap-1.5 text-xs font-medium text-zinc-400 hover:text-white transition-colors"
+          >
+            <ArrowLeft className="w-3.5 h-3.5" />
+            All Champions
+          </Link>
+          {loading && data !== null && (
+            <span className="inline-flex items-center gap-1.5 rounded-full bg-white/[0.06] px-2.5 py-0.5 text-[11px] font-medium text-zinc-300">
+              <Loader2 className="h-3 w-3 animate-spin text-emerald-400" />
+              Updating…
+            </span>
+          )}
+        </div>
 
         {data === null ? (
           <div className="py-24 text-center text-zinc-500 text-sm">

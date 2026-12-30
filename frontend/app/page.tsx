@@ -2,7 +2,7 @@
 
 import { useEffect, useMemo, useState } from "react";
 import Link from "next/link";
-import { ArrowUpDown, Search } from "lucide-react";
+import { ArrowUpDown, Loader2, Search } from "lucide-react";
 import { FilterBar } from "@/components/FilterBar";
 import { RoleIcon } from "@/components/RoleIcon";
 import { Sparkline } from "@/components/Sparkline";
@@ -161,7 +161,15 @@ export default function MetaPage() {
       <main className="max-w-[1380px] mx-auto px-5 sm:px-8 py-8 space-y-6">
         <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
           <div>
-            <h1 className="text-2xl font-semibold tracking-tight text-white">Champions</h1>
+            <div className="flex items-center gap-2.5">
+              <h1 className="text-2xl font-semibold tracking-tight text-white">Champions</h1>
+              {loading && rows.length > 0 && (
+                <span className="inline-flex items-center gap-1.5 rounded-full bg-white/[0.06] px-2.5 py-0.5 text-[11px] font-medium text-zinc-300">
+                  <Loader2 className="h-3 w-3 animate-spin text-emerald-400" />
+                  Updating…
+                </span>
+              )}
+            </div>
             <p className="text-[13px] text-zinc-400 mt-1">
               <span className="font-mono tabular-nums text-zinc-300">
                 {totalMatches.toLocaleString()}

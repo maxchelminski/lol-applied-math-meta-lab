@@ -2,7 +2,7 @@
 
 import { useEffect, useMemo, useState } from "react";
 import Link from "next/link";
-import { Lock, X } from "lucide-react";
+import { Loader2, Lock, X } from "lucide-react";
 import {
   CartesianGrid,
   ResponsiveContainer,
@@ -407,6 +407,76 @@ function RecommendedPickCard({
   );
 }
 
+function RecommendationsHeader({
+  isFirstPick,
+  pickingSide,
+  targetRole,
+  onTargetRoleChange,
+  loading,
+}: {
+  isFirstPick: boolean;
+  pickingSide: "ally" | "enemy";
+  targetRole: string;
+  onTargetRoleChange: (role: string) => void;
+  loading: boolean;
+}) {
+  return (
+    <div className="flex flex-wrap items-center gap-3">
+      <div className="inline-flex rounded-lg bg-[#07090e] border border-white/[0.07] p-0.5 gap-0.5">
+        {TARGET_ROLES.map((r) => {
+          const active = targetRole === r.value;
+          return (
+            <button
+              key={r.value}
+              type="button"
+              title={r.title}
+              aria-label={r.title}
+              aria-pressed={active}
+              onClick={() => onTargetRoleChange(r.value)}
+              className={`flex h-8 w-8 items-center justify-center rounded-md transition-all cursor-pointer ${
+                active ? "bg-emerald-500/20 ring-1 ring-emerald-400/40" : "hover:bg-white/[0.05]"
+              }`}
+            >
+              <RoleIcon
+                role={r.value}
+                size={16}
+                className={active ? "opacity-100 brightness-125" : "opacity-45 hover:opacity-80"}
+              />
+            </button>
+          );
+        })}
+      </div>
+      <div>
+        <h3 className="inline-flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-zinc-300">
+          {isFirstPick ? (
+            "Optimal First Picks (Blind)"
+          ) : (
+            <>
+              <span
+                className={`h-2 w-2 rounded-full ${
+                  pickingSide === "ally" ? "bg-emerald-400" : "bg-rose-400"
+                }`}
+              />
+              Recommended Picks · {pickingSide === "ally" ? "Blue Side" : "Red Side"}
+            </>
+          )}
+          {loading && (
+            <span className="inline-flex items-center gap-1 rounded-full bg-white/[0.06] px-2 py-0.5 text-[10px] font-medium normal-case tracking-normal text-zinc-300">
+              <Loader2 className="h-3 w-3 animate-spin text-emerald-400" />
+              Updating…
+            </span>
+          )}
+        </h3>
+        {isFirstPick && (
+          <p className="text-[11px] text-zinc-500 mt-0.5">
+            Prioritizes blind safety, team-comp flexibility, and multi-role flex value.
+          </p>
+        )}
+      </div>
+    </div>
+  );
+}
+
 function ScoreMeter({
   label,
   value,
@@ -455,7 +525,10 @@ export default function SpectralPage() {
   const [enemies, setEnemies] = useState<DraftPick[]>([]);
   const [pickingSide, setPickingSide] = useState<"ally" | "enemy">("ally");
   const [targetRole, setTargetRole] = useState("ALL");
-  const [recs, setRecs] = useState<DraftRecommendation[]>([]);
+  const [recsReq, setRecsReq] = useState<{ key: string; items: DraftRecommendation[] }>({
+    key: "",
+    items: [],
+  });
 
   useEffect(() => {
     let active = true;
@@ -474,8 +547,15 @@ export default function SpectralPage() {
   const loading = specReq.key !== q || specReq.state.status === "loading";
   const data = specReq.state.status === "ready" ? specReq.state.data : null;
 
+  const recKey = useMemo(() => {
+    const aKey = allies.map((p) => `${p.champion_id}:${p.role}`).join(",");
+    const eKey = enemies.map((p) => `${p.champion_id}:${p.role}`).join(",");
+    return `${q}|${pickingSide}|${targetRole}|${aKey}|${eKey}`;
+  }, [q, pickingSide, targetRole, allies, enemies]);
+
   useEffect(() => {
     if (!data) return;
+    let active = true;
     const activeAllies = pickingSide === "ally" ? allies : enemies;
     const activeEnemies = pickingSide === "ally" ? enemies : allies;
     apiFetch<{ recommendations: DraftRecommendation[] }>("/api/v1/draft/recommend", {
@@ -492,19 +572,30 @@ export default function SpectralPage() {
         region: filters.region,
       }),
     })
-      .then((r) => setRecs(r.recommendations))
-      .catch(() => {});
+      .then((r) => {
+        if (active) setRecsReq({ key: recKey, items: r.recommendations });
+      })
+      .catch(() => {
+        if (active) setRecsReq((prev) => ({ ...prev, key: recKey }));
+      });
+    return () => {
+      active = false;
+    };
   }, [
     allies,
     enemies,
     pickingSide,
     targetRole,
+    recKey,
     data,
     filters.startDate,
     filters.endDate,
     filters.tier,
     filters.region,
   ]);
+
+  const recs = recsReq.items;
+  const recsLoading = Boolean(data) && recsReq.key !== recKey;
 
   const pickerChampions = useMemo<DraftCandidateOption[]>(
     () =>
@@ -641,58 +732,18 @@ export default function SpectralPage() {
 
             {/* Ranked Candidate Cards */}
             <div className="space-y-3">
-              <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
-                <div className="flex flex-wrap items-center gap-3">
-                  <div className="inline-flex rounded-lg bg-[#07090e] border border-white/[0.07] p-0.5 gap-0.5">
-                    {TARGET_ROLES.map((r) => {
-                      const active = targetRole === r.value;
-                      return (
-                        <button
-                          key={r.value}
-                          type="button"
-                          title={r.title}
-                          aria-label={r.title}
-                          aria-pressed={active}
-                          onClick={() => setTargetRole(r.value)}
-                          className={`flex h-8 w-8 items-center justify-center rounded-md transition-all cursor-pointer ${
-                            active
-                              ? "bg-emerald-500/20 ring-1 ring-emerald-400/40"
-                              : "hover:bg-white/[0.05]"
-                          }`}
-                        >
-                          <RoleIcon
-                            role={r.value}
-                            size={16}
-                            className={active ? "opacity-100 brightness-125" : "opacity-45 hover:opacity-80"}
-                          />
-                        </button>
-                      );
-                    })}
-                  </div>
-                  <div>
-                    <h3 className="inline-flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-zinc-300">
-                      {allies.length === 0 && enemies.length === 0 ? (
-                        "Optimal First Picks (Blind)"
-                      ) : (
-                        <>
-                          <span
-                            className={`h-2 w-2 rounded-full ${
-                              pickingSide === "ally" ? "bg-emerald-400" : "bg-rose-400"
-                            }`}
-                          />
-                          Recommended Picks · {pickingSide === "ally" ? "Blue Side" : "Red Side"}
-                        </>
-                      )}
-                    </h3>
-                    {allies.length === 0 && enemies.length === 0 && (
-                      <p className="text-[11px] text-zinc-500 mt-0.5">
-                        Prioritizes blind safety, team-comp flexibility, and multi-role flex value.
-                      </p>
-                    )}
-                  </div>
-                </div>
-              </div>
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+              <RecommendationsHeader
+                isFirstPick={allies.length === 0 && enemies.length === 0}
+                pickingSide={pickingSide}
+                targetRole={targetRole}
+                onTargetRoleChange={setTargetRole}
+                loading={recsLoading}
+              />
+              <div
+                className={`grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 transition-opacity ${
+                  recsLoading ? "opacity-50 pointer-events-none" : "opacity-100"
+                }`}
+              >
                 {recs.map((r) => (
                   <RecommendedPickCard
                     key={r.champion_id}

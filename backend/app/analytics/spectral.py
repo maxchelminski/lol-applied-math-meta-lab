@@ -67,11 +67,13 @@ def _participant_maps(
     wr_map = {int(r["champion_id"]): round(float(r["wins"]) / max(1, int(r["games"])) * 100.0, 2) for _, r in pg.iterrows()}
     rm_sorted = rm.sort_values("rg", ascending=False)
     role_map = {int(r["champion_id"]): str(r["role"]) for _, r in rm_sorted.drop_duplicates("champion_id").iterrows()}
-    flex_roles: dict[int, set[str]] = {}
+    flex_roles: dict[int, set[str]] = {
+        cid: {r.upper()} for cid, r in role_map.items()
+    }
     for _, r in rm.iterrows():
         cid, role, rg = int(r["champion_id"]), str(r["role"]).upper(), int(r["rg"])
         total = max(1, games_map.get(cid, 1))
-        if rg >= 20 or (rg / total) >= 0.15:
+        if rg >= 30 and (rg / total) >= 0.08:
             flex_roles.setdefault(cid, set()).add(role)
     return games_map, wr_map, role_map, flex_roles
 
