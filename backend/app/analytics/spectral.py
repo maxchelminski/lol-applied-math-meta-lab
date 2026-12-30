@@ -11,6 +11,8 @@ Improvements:
 
 from __future__ import annotations
 
+import math
+from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
@@ -185,16 +187,87 @@ def compute_spectral_topology(
     return {"nodes": nodes, "clusters": clusters}
 
 
-def recommend_draft_picks(
+@dataclass(frozen=True)
+class _DraftContext:
+    allies: list[int]
+    enemies: list[int]
+    ally_roles: dict[int, str]
+    enemy_roles: dict[int, str]
+    node_map: dict[int, dict[str, Any]]
+    ctr_map: dict[tuple[int, int], float]
+    centroid: tuple[float, float] | None
+    median_dist: float
+
+
+def _resolve_candidate_role(node: dict[str, Any], role_filter: str, taken_ally_roles: set[str]) -> str | None:
+    if role_filter != "ALL":
+        return role_filter if role_filter in node.get("roles", [node["role"]]) else None
+    if not taken_ally_roles or len(taken_ally_roles) >= 5:
+        return str(node["role"])
+    candidates = [str(node["role"])] + [str(r) for r in node.get("roles", []) if str(r) != str(node["role"])]
+    for r in candidates:
+        if r.upper() not in taken_ally_roles:
+            return r.upper()
+    return None
+
+
+def _build_centroid(allies: list[int], node_map: dict[int, dict[str, Any]]) -> tuple[tuple[float, float] | None, float]:
+    ally_coords = [
+        (float(node_map[a]["fiedler"]), float(node_map[a]["dim3"]))
+        for a in allies
+        if a in node_map
+    ]
+    if not ally_coords:
+        return None, 1.0
+    cx = sum(p[0] for p in ally_coords) / len(ally_coords)
+    cy = sum(p[1] for p in ally_coords) / len(ally_coords)
+    dists = [math.hypot(float(n["fiedler"]) - cx, float(n["dim3"]) - cy) for n in node_map.values()]
+    median_dist = float(np.median(dists)) if dists else 1.0
+    return (cx, cy), max(median_dist, 1e-6)
+
+
+def _spectral_comp_fit(node: dict[str, Any], ctx: _DraftContext) -> float:
+    if ctx.centroid is None:
+        return 0.6 * ((float(node["centrality"]) - 50.0) / 50.0)
+    d = math.hypot(float(node["fiedler"]) - ctx.centroid[0], float(node["dim3"]) - ctx.centroid[1])
+    norm = max(-1.0, min(1.0, (ctx.median_dist - d) / ctx.median_dist))
+    return 0.8 * norm
+
+
+def _counter_fit_score(cid: int, cand_role: str, ctx: _DraftContext) -> float:
+    total = 0.0
+    for e in ctx.enemies:
+        e_role = (ctx.enemy_roles.get(e) or str(ctx.node_map.get(e, {}).get("role", ""))).upper()
+        weight = 1.5 if e_role == cand_role else 0.75
+        total += weight * ctx.ctr_map.get((cid, e), 0.0)
+    return total
+
+
+def _blind_safety_score(blind_val: Any, cand_role: str, ctx: _DraftContext) -> float:
+    unrevealed = max(0, 5 - len(ctx.enemies)) / 5.0
+    if blind_val is None or unrevealed <= 0.0:
+        return 0.0
+    lane_revealed = any(
+        (ctx.enemy_roles.get(e) or str(ctx.node_map.get(e, {}).get("role", ""))).upper() == cand_role
+        for e in ctx.enemies
+    )
+    weight = unrevealed * (0.45 if lane_revealed else 1.25)
+    return ((float(blind_val) - 50.0) / 50.0) * weight
+
+
+def recommend_draft_picks(  # noqa: PLR0913 - public API accepts optional role maps
     allies: list[int],
     enemies: list[int],
     target_role: str | None,
     topology: dict[str, Any],
     synergy_df: pd.DataFrame,
     counters_df: pd.DataFrame,
+    *,
     top_n: int = 8,
+    ally_roles: dict[int, str] | None = None,
+    enemy_roles: dict[int, str] | None = None,
 ) -> list[dict[str, Any]]:
-    """Additive Draft Recommender expressed in transparent Expected Win Rate Lift (%)."""
+    """Unbiased Draft Fit recommender (no base win-rate bias)."""
     nodes = topology.get("nodes", [])
     if not nodes:
         return []
@@ -203,41 +276,49 @@ def recommend_draft_picks(
     syn_map = _weighted_pair_map(synergy_df)
     ctr_map = _weighted_pair_map(counters_df)
     role_filter = (target_role or "ALL").upper()
+    norm_ally_roles = {int(k): v.upper() for k, v in (ally_roles or {}).items() if v}
+    norm_enemy_roles = {int(k): v.upper() for k, v in (enemy_roles or {}).items() if v}
+    taken_ally_roles = set(norm_ally_roles.values())
+    centroid, median_dist = _build_centroid(allies, node_map)
+    ctx = _DraftContext(
+        allies=allies,
+        enemies=enemies,
+        ally_roles=norm_ally_roles,
+        enemy_roles=norm_enemy_roles,
+        node_map=node_map,
+        ctr_map=ctr_map,
+        centroid=centroid,
+        median_dist=median_dist,
+    )
 
     recs: list[dict[str, Any]] = []
     for n in nodes:
         cid = int(n["champion_id"])
         if cid in banned:
             continue
-        if role_filter != "ALL" and role_filter not in n.get("roles", [n["role"]]):
+        cand_role = _resolve_candidate_role(n, role_filter, taken_ally_roles)
+        if cand_role is None:
             continue
 
-        syn_score = float(np.mean([syn_map.get((cid, a), 0.0) for a in allies])) if allies else 0.0
-        # Weight same-role enemy counter 2x relative to cross-role matchups
-        ctr_weights: list[tuple[float, float]] = []
-        for e in enemies:
-            enode = node_map.get(e)
-            w = 2.0 if (enode and enode["role"] == n["role"]) else 1.0
-            ctr_weights.append((ctr_map.get((cid, e), 0.0), w))
-        ctr_score = sum(v * w for v, w in ctr_weights) / sum(w for _, w in ctr_weights) if ctr_weights else 0.0
-
-        base_wr_delta = float(n["win_rate"]) - 50.0
+        syn_score = float(sum(syn_map.get((cid, a), 0.0) for a in allies))
+        ctr_score = _counter_fit_score(cid, cand_role, ctx)
+        comp_fit_score = _spectral_comp_fit(n, ctx)
         blind_val = n.get("blindability")
-        blind_bonus = ((float(blind_val) - 50.0) / 50.0) if (len(enemies) < 3 and blind_val is not None) else 0.0
-        total_score = syn_score + ctr_score + base_wr_delta + blind_bonus
+        blind_bonus = _blind_safety_score(blind_val, cand_role, ctx)
+        total_score = syn_score + ctr_score + comp_fit_score + blind_bonus
 
         recs.append({
             "champion_id": cid,
             "name": n["name"],
             "icon_url": n["icon_url"],
-            "role": n["role"],
+            "role": cand_role,
             "cluster_name": n["cluster_name"],
             "win_rate": n["win_rate"],
             "blindability": blind_val,
             "centrality": n["centrality"],
             "synergy_score": round(syn_score, 2),
             "counter_score": round(ctr_score, 2),
-            "base_wr_delta": round(base_wr_delta, 2),
+            "comp_fit_score": round(comp_fit_score, 2),
             "blind_bonus": round(blind_bonus, 2),
             "total_score": round(total_score, 2),
         })

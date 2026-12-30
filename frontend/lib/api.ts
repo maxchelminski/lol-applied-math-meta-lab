@@ -203,7 +203,7 @@ export interface DraftRecommendation {
   centrality: number;
   synergy_score: number;
   counter_score: number;
-  base_wr_delta: number;
+  comp_fit_score: number;
   blind_bonus: number;
   total_score: number;
 }

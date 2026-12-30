@@ -410,6 +410,8 @@ export default function SpectralPage() {
       body: JSON.stringify({
         allies: allies.map((p) => p.champion_id),
         enemies: enemies.map((p) => p.champion_id),
+        ally_roles: Object.fromEntries(allies.map((p) => [p.champion_id, p.role])),
+        enemy_roles: Object.fromEntries(enemies.map((p) => [p.champion_id, p.role])),
         target_role: targetRole,
         start_date: filters.startDate,
         end_date: filters.endDate,
@@ -506,7 +508,7 @@ export default function SpectralPage() {
                   5v5 Draft Board
                 </h2>
                 <p className="text-xs text-zinc-500 mt-0.5">
-                  Ranks picks by expected win-rate gain: ally synergy + enemy matchups + champion base win rate + blind safety.
+                  Ranks picks purely by draft fit: ally synergy + role-aware matchups + comp alignment + pick-order blind safety (no base win-rate bias).
                 </p>
               </div>
               <div className="flex items-center gap-2.5">
@@ -610,7 +612,7 @@ export default function SpectralPage() {
                     <div className="space-y-2 pt-3 border-t border-white/[0.05]">
                       <ScoreMeter label="Synergy" value={r.synergy_score} accent="#34d399" />
                       <ScoreMeter label="Matchup" value={r.counter_score} accent="#fb7185" />
-                      <ScoreMeter label="Base WR" value={r.base_wr_delta} accent="#818cf8" />
+                      <ScoreMeter label="Comp Fit" value={r.comp_fit_score} accent="#818cf8" />
                       <ScoreMeter label="Blind" value={r.blind_bonus} accent="#fbbf24" />
                     </div>
                   </Link>

@@ -586,6 +586,8 @@ def spectral_explorer(
 class DraftRecommendRequest(BaseModel):
     allies: list[int] = []
     enemies: list[int] = []
+    ally_roles: dict[int, str] = {}
+    enemy_roles: dict[int, str] = {}
     target_role: str | None = "ALL"
     start_date: str | None = None
     end_date: str | None = None
@@ -605,5 +607,7 @@ def draft_recommend(body: DraftRecommendRequest) -> dict[str, Any]:
         synergy_df=bundle["synergy_df"],
         counters_df=bundle["counters_all"],
         top_n=8,
+        ally_roles=body.ally_roles,
+        enemy_roles=body.enemy_roles,
     )
     return {"recommendations": recs}
