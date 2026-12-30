@@ -310,6 +310,7 @@ def _compute_meta_overview(
     mastery_map = compute_all_mastery_deltas_from_summary(mastery_summary)
 
     total_picks = float(parts_df["games"].sum())
+    effective_matches = max(1.0, total_picks / (10.0 if role_filter == "ALL" else 2.0))
     approx_matches = int(bundle["total_matches"])
 
     work = parts_df.copy()
@@ -335,7 +336,7 @@ def _compute_meta_overview(
         n_games = int(r["games"])
         role_share = round(primary_role_games.get(cid, n_games) / max(1, champ_total_games.get(cid, n_games)) * 100.0, 2)
         wr = float(r["wins"]) / max(1, n_games) * 100.0
-        pick_rate = (n_games / max(1.0, total_picks / 10.0)) * 100.0
+        pick_rate = (n_games / effective_matches) * 100.0
         sc = scaling_map.get(cid, {"archetype": "Flat", "slope": 0.0, "sparkline": []})
         bd = blind_details.get(cid, {"blindability": None, "counter_risk_pct": None, "true_spread_pct": None})
         node = node_map.get(cid, {})
