@@ -20,7 +20,7 @@ import pandas as pd
 from scipy.linalg import eigh
 from sklearn.cluster import KMeans
 
-from app.analytics.interactions import ALL_ROLES, ROLE_SPREAD_PRIOR
+from app.analytics.interactions import ALL_ROLES
 from app.ddragon import ddragon
 
 
@@ -247,7 +247,12 @@ def _build_centroid(allies: list[int], node_map: dict[int, dict[str, Any]]) -> t
 
 def _spectral_comp_fit(node: dict[str, Any], ctx: _DraftContext) -> float:
     if ctx.centroid is None:
-        return 0.6 * ((float(node["centrality"]) - 50.0) / 50.0)
+        base = 0.6 * ((float(node["centrality"]) - 50.0) / 50.0)
+        if not ctx.enemies:
+            n_roles = len(node.get("roles", [node["role"]]))
+            flex_bonus = 0.55 if n_roles >= 3 else 0.35 if n_roles == 2 else 0.0
+            return base + flex_bonus
+        return base
     d = math.hypot(float(node["fiedler"]) - ctx.centroid[0], float(node["dim3"]) - ctx.centroid[1])
     norm = max(-1.0, min(1.0, (ctx.median_dist - d) / ctx.median_dist))
     return 0.8 * norm
@@ -273,9 +278,9 @@ def _blind_safety_score(cid: int, blind_val: Any, cand_role: str, ctx: _DraftCon
     total_spread = 0.0
     unrevealed_spread = 0.0
     for r in ALL_ROLES:
-        prior_s = ctx.role_spreads.get((cand_role, r), ROLE_SPREAD_PRIOR.get((cand_role, r), 0.004))
+        prior_s = ctx.role_spreads.get((cand_role, r), 0.006)
         champ_s = float(champ_spreads.get(r, 0.0)) / 100.0
-        eff_s = (0.65 * champ_s + 0.35 * prior_s) if champ_s > 0.0 else prior_s
+        eff_s = champ_s if champ_s > 0.0 else prior_s
         total_spread += eff_s
         if r not in revealed_roles:
             unrevealed_spread += eff_s
@@ -320,7 +325,7 @@ def recommend_draft_picks(  # noqa: PLR0913 - public API accepts optional role m
         ctr_map=ctr_map,
         ctr_role_map=ctr_role_map,
         blind_details=blind_details or {},
-        role_spreads=role_spread_matrix or ROLE_SPREAD_PRIOR,
+        role_spreads=role_spread_matrix or {},
         centroid=centroid,
         median_dist=median_dist,
     )

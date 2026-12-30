@@ -112,7 +112,7 @@ def _get_pair_bundle(
         synergy_df = compute_regularized_pairs(pair_all, parts_summary, "synergy", min_games=5)
         counters_all = compute_regularized_pairs(pair_all, parts_summary, "counter", min_games=5, same_role_only=False)
         role_spread_matrix = compute_role_spread_matrix(counters_all)
-        blind_details = compute_blindability_details(counters_all)
+        blind_details = compute_blindability_details(counters_all, role_spread_matrix=role_spread_matrix)
         blind_map = {k: v["blindability"] for k, v in blind_details.items()}
         topo = compute_spectral_topology(synergy_df, counters_all, parts_summary, blind_map)
         bundle = {

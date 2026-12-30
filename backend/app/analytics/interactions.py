@@ -12,6 +12,7 @@ Methodologies (Joseph Zinski, videos 3t5dEYyLua0 & j7tOMY-HAsk):
 
 from __future__ import annotations
 
+import math
 from typing import Any
 
 import numpy as np
@@ -24,35 +25,6 @@ ALL_ROLES = ["TOP", "JUNGLE", "MID", "BOT", "SUPPORT"]
 MIN_ROLE_GAMES_FOR_SPREAD = 40
 MIN_TOTAL_GAMES_FOR_BLIND = 150
 MIN_ROLE_GAMES_FOR_BASE_WR = 15
-
-# Empirical (my_role, enemy_role) true win-rate spread priors (MachineLoLing chart).
-ROLE_SPREAD_PRIOR: dict[tuple[str, str], float] = {
-    ("TOP", "TOP"): 0.0170,
-    ("TOP", "JUNGLE"): 0.0028,
-    ("TOP", "MID"): 0.0026,
-    ("TOP", "BOT"): 0.0017,
-    ("TOP", "SUPPORT"): 0.0017,
-    ("JUNGLE", "TOP"): 0.0033,
-    ("JUNGLE", "JUNGLE"): 0.0067,
-    ("JUNGLE", "MID"): 0.0054,
-    ("JUNGLE", "BOT"): 0.0029,
-    ("JUNGLE", "SUPPORT"): 0.0042,
-    ("MID", "TOP"): 0.0028,
-    ("MID", "JUNGLE"): 0.0047,
-    ("MID", "MID"): 0.0123,
-    ("MID", "BOT"): 0.0026,
-    ("MID", "SUPPORT"): 0.0027,
-    ("BOT", "TOP"): 0.0022,
-    ("BOT", "JUNGLE"): 0.0031,
-    ("BOT", "MID"): 0.0030,
-    ("BOT", "BOT"): 0.0066,
-    ("BOT", "SUPPORT"): 0.0064,
-    ("SUPPORT", "TOP"): 0.0018,
-    ("SUPPORT", "JUNGLE"): 0.0042,
-    ("SUPPORT", "MID"): 0.0031,
-    ("SUPPORT", "BOT"): 0.0062,
-    ("SUPPORT", "SUPPORT"): 0.0076,
-}
 
 
 def _odds(p: np.ndarray) -> np.ndarray:
@@ -131,14 +103,18 @@ def compute_regularized_pairs(
     games_f = df["games"].astype(float).to_numpy()
     raw_wr = df["wins"].astype(float).to_numpy() / np.maximum(games_f, 1.0)
     raw_delta = raw_wr - exp_wr
+    df["raw_wr"] = raw_wr
+    df["expected_wr"] = exp_wr
+    df["raw_delta"] = raw_delta
     if relation == "counter":
+        role_matrix = compute_role_spread_matrix(df)
         eff_prior = np.array(
             [
                 float(
                     np.clip(
-                        prior_weight * (0.010 / max(ROLE_SPREAD_PRIOR.get((str(ra).upper(), str(rb).upper()), 0.004), 0.0015)) ** 1.5,
-                        120.0,
-                        900.0,
+                        0.25 / max(role_matrix.get((str(ra).upper(), str(rb).upper()), 0.008), 0.0015) ** 2,
+                        100.0,
+                        1500.0,
                     )
                 )
                 for ra, rb in zip(df["role_a"], df["role_b"], strict=False)
@@ -147,30 +123,38 @@ def compute_regularized_pairs(
         )
     else:
         eff_prior = np.full(len(df), prior_weight, dtype=float)
-    shrunk_delta = (games_f / (games_f + eff_prior)) * raw_delta
-
-    df["raw_wr"] = raw_wr
-    df["expected_wr"] = exp_wr
-    df["raw_delta"] = raw_delta
-    df["shrunk_delta"] = shrunk_delta
+    df["shrunk_delta"] = (games_f / (games_f + eff_prior)) * raw_delta
     return df
 
 
 def compute_role_spread_matrix(counters_df: pd.DataFrame) -> dict[tuple[str, str], float]:
-    """Compute empirical 5x5 (my_role, enemy_role) true spread blended with prior."""
-    matrix: dict[tuple[str, str], float] = dict(ROLE_SPREAD_PRIOR)
+    """Compute pure data-driven 5x5 (my_role, enemy_role) true spread matrix."""
     if counters_df.empty or "role_a" not in counters_df.columns or "role_b" not in counters_df.columns:
-        return matrix
+        return {(ra, rb): 0.008 for ra in ALL_ROLES for rb in ALL_ROLES}
+    raw_cells: dict[tuple[str, str], tuple[float, float]] = {}
+    weighted_sum = 0.0
+    total_w = 0.0
     for ra in ALL_ROLES:
         for rb in ALL_ROLES:
-            prior = ROLE_SPREAD_PRIOR[(ra, rb)]
             sub = counters_df[(counters_df["role_a"] == ra) & (counters_df["role_b"] == rb)]
             sigma = _true_spread_from_frame(sub) if not sub.empty else None
             if sigma is None:
                 continue
             n_games = float(sub["games"].sum())
-            w_emp = n_games / (n_games + 5000.0)
-            matrix[(ra, rb)] = float(w_emp * sigma + (1.0 - w_emp) * prior)
+            raw_cells[(ra, rb)] = (sigma, n_games)
+            weighted_sum += sigma * n_games
+            total_w += n_games
+    global_sigma = (weighted_sum / total_w) if total_w > 0.0 else 0.008
+    matrix: dict[tuple[str, str], float] = {}
+    for ra in ALL_ROLES:
+        for rb in ALL_ROLES:
+            cell = raw_cells.get((ra, rb))
+            if cell is None:
+                matrix[(ra, rb)] = global_sigma
+            else:
+                sigma, n_games = cell
+                w = n_games / (n_games + 500.0)
+                matrix[(ra, rb)] = math.sqrt(w * (sigma**2) + (1.0 - w) * (global_sigma**2))
     return matrix
 
 
@@ -192,34 +176,45 @@ def _true_spread_from_frame(sub_df: pd.DataFrame) -> float | None:
 def compute_blindability_details(
     counters_all_roles_df: pd.DataFrame,
     counter_threshold: float = 0.03,
+    role_spread_matrix: dict[tuple[str, str], float] | None = None,
 ) -> dict[int, dict[str, Any]]:
-    """Compute gated 5-role cross-lane counter risk and total true spread per champion."""
+    """Compute EB-shrunk 5-role cross-lane counter risk and total true spread per champion."""
     if counters_all_roles_df.empty:
         return {}
+    matrix = role_spread_matrix or compute_role_spread_matrix(counters_all_roles_df)
     out: dict[int, dict[str, Any]] = {}
     for cid, grp in counters_all_roles_df.groupby("champ_a"):
         total_games = float(grp["games"].sum())
+        if "role_a" in grp.columns:
+            role_totals = grp.groupby("role_a")["games"].sum()
+            my_role = str(role_totals.idxmax()).upper() if not role_totals.empty else "MID"
+        else:
+            my_role = "MID"
         role_spreads: dict[str, float] = {}
         p_not_countered = 1.0
-        valid_sigmas: list[float] = []
+        sigmas: list[float] = []
         has_sufficient = total_games >= MIN_TOTAL_GAMES_FOR_BLIND
 
         for role in ALL_ROLES:
+            prior_sigma = matrix.get((my_role, role), 0.008)
             r_grp = grp[grp["role_b"] == role]
-            sigma = _true_spread_from_frame(r_grp) if not r_grp.empty else None
-            if sigma is None:
-                role_spreads[role] = 0.0
-                continue
+            n_role = float(r_grp["games"].sum()) if not r_grp.empty else 0.0
+            emp_sigma = _true_spread_from_frame(r_grp) if not r_grp.empty else None
+            if emp_sigma is not None:
+                w = n_role / (n_role + 400.0)
+                sigma = math.sqrt(w * (emp_sigma**2) + (1.0 - w) * (prior_sigma**2))
+            else:
+                sigma = prior_sigma
             role_spreads[role] = round(sigma * 100.0, 2)
-            valid_sigmas.append(sigma)
+            sigmas.append(sigma)
             if sigma > 0.0005:
                 p_ctr_r = float(norm.cdf(-counter_threshold / sigma))
                 p_not_countered *= 1.0 - p_ctr_r
 
-        if has_sufficient and valid_sigmas:
+        if has_sufficient and sigmas:
             counter_risk = round((1.0 - p_not_countered) * 100.0, 1)
             blindability: float | None = round(float(np.clip(100.0 - counter_risk, 0.1, 100.0)), 1)
-            true_spread_pct: float | None = round(float(np.sqrt(sum(s**2 for s in valid_sigmas))) * 100.0, 2)
+            true_spread_pct: float | None = round(float(np.sqrt(sum(s**2 for s in sigmas))) * 100.0, 2)
             counter_risk_pct: float | None = counter_risk
         else:
             blindability = None
