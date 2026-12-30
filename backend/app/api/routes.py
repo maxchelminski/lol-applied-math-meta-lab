@@ -12,6 +12,7 @@ from pydantic import BaseModel
 from app.analytics.interactions import (
     compute_blindability_details,
     compute_regularized_pairs,
+    compute_role_spread_matrix,
     format_champion_pairs,
 )
 from app.analytics.mastery import compute_all_mastery_deltas_from_summary, compute_mastery_curve
@@ -110,6 +111,7 @@ def _get_pair_bundle(
             mastery_summary = f_mastery.result()
         synergy_df = compute_regularized_pairs(pair_all, parts_summary, "synergy", min_games=5)
         counters_all = compute_regularized_pairs(pair_all, parts_summary, "counter", min_games=5, same_role_only=False)
+        role_spread_matrix = compute_role_spread_matrix(counters_all)
         blind_details = compute_blindability_details(counters_all)
         blind_map = {k: v["blindability"] for k, v in blind_details.items()}
         topo = compute_spectral_topology(synergy_df, counters_all, parts_summary, blind_map)
@@ -121,6 +123,7 @@ def _get_pair_bundle(
             "mastery_summary": mastery_summary,
             "synergy_df": synergy_df,
             "counters_all": counters_all,
+            "role_spread_matrix": role_spread_matrix,
             "blind_details": blind_details,
             "blind_map": blind_map,
             "topo": topo,
@@ -609,5 +612,7 @@ def draft_recommend(body: DraftRecommendRequest) -> dict[str, Any]:
         top_n=8,
         ally_roles=body.ally_roles,
         enemy_roles=body.enemy_roles,
+        blind_details=bundle["blind_details"],
+        role_spread_matrix=bundle["role_spread_matrix"],
     )
     return {"recommendations": recs}

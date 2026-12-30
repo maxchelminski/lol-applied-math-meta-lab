@@ -25,6 +25,35 @@ MIN_ROLE_GAMES_FOR_SPREAD = 40
 MIN_TOTAL_GAMES_FOR_BLIND = 150
 MIN_ROLE_GAMES_FOR_BASE_WR = 15
 
+# Empirical (my_role, enemy_role) true win-rate spread priors (MachineLoLing chart).
+ROLE_SPREAD_PRIOR: dict[tuple[str, str], float] = {
+    ("TOP", "TOP"): 0.0170,
+    ("TOP", "JUNGLE"): 0.0028,
+    ("TOP", "MID"): 0.0026,
+    ("TOP", "BOT"): 0.0017,
+    ("TOP", "SUPPORT"): 0.0017,
+    ("JUNGLE", "TOP"): 0.0033,
+    ("JUNGLE", "JUNGLE"): 0.0067,
+    ("JUNGLE", "MID"): 0.0054,
+    ("JUNGLE", "BOT"): 0.0029,
+    ("JUNGLE", "SUPPORT"): 0.0042,
+    ("MID", "TOP"): 0.0028,
+    ("MID", "JUNGLE"): 0.0047,
+    ("MID", "MID"): 0.0123,
+    ("MID", "BOT"): 0.0026,
+    ("MID", "SUPPORT"): 0.0027,
+    ("BOT", "TOP"): 0.0022,
+    ("BOT", "JUNGLE"): 0.0031,
+    ("BOT", "MID"): 0.0030,
+    ("BOT", "BOT"): 0.0066,
+    ("BOT", "SUPPORT"): 0.0064,
+    ("SUPPORT", "TOP"): 0.0018,
+    ("SUPPORT", "JUNGLE"): 0.0042,
+    ("SUPPORT", "MID"): 0.0031,
+    ("SUPPORT", "BOT"): 0.0062,
+    ("SUPPORT", "SUPPORT"): 0.0076,
+}
+
 
 def _odds(p: np.ndarray) -> np.ndarray:
     p_clip = np.clip(p, 0.05, 0.95)
@@ -102,13 +131,47 @@ def compute_regularized_pairs(
     games_f = df["games"].astype(float).to_numpy()
     raw_wr = df["wins"].astype(float).to_numpy() / np.maximum(games_f, 1.0)
     raw_delta = raw_wr - exp_wr
-    shrunk_delta = (games_f / (games_f + prior_weight)) * raw_delta
+    if relation == "counter":
+        eff_prior = np.array(
+            [
+                float(
+                    np.clip(
+                        prior_weight * (0.010 / max(ROLE_SPREAD_PRIOR.get((str(ra).upper(), str(rb).upper()), 0.004), 0.0015)) ** 1.5,
+                        120.0,
+                        900.0,
+                    )
+                )
+                for ra, rb in zip(df["role_a"], df["role_b"], strict=False)
+            ],
+            dtype=float,
+        )
+    else:
+        eff_prior = np.full(len(df), prior_weight, dtype=float)
+    shrunk_delta = (games_f / (games_f + eff_prior)) * raw_delta
 
     df["raw_wr"] = raw_wr
     df["expected_wr"] = exp_wr
     df["raw_delta"] = raw_delta
     df["shrunk_delta"] = shrunk_delta
     return df
+
+
+def compute_role_spread_matrix(counters_df: pd.DataFrame) -> dict[tuple[str, str], float]:
+    """Compute empirical 5x5 (my_role, enemy_role) true spread blended with prior."""
+    matrix: dict[tuple[str, str], float] = dict(ROLE_SPREAD_PRIOR)
+    if counters_df.empty or "role_a" not in counters_df.columns or "role_b" not in counters_df.columns:
+        return matrix
+    for ra in ALL_ROLES:
+        for rb in ALL_ROLES:
+            prior = ROLE_SPREAD_PRIOR[(ra, rb)]
+            sub = counters_df[(counters_df["role_a"] == ra) & (counters_df["role_b"] == rb)]
+            sigma = _true_spread_from_frame(sub) if not sub.empty else None
+            if sigma is None:
+                continue
+            n_games = float(sub["games"].sum())
+            w_emp = n_games / (n_games + 5000.0)
+            matrix[(ra, rb)] = float(w_emp * sigma + (1.0 - w_emp) * prior)
+    return matrix
 
 
 def _true_spread_from_frame(sub_df: pd.DataFrame) -> float | None:

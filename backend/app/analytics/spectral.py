@@ -20,6 +20,7 @@ import pandas as pd
 from scipy.linalg import eigh
 from sklearn.cluster import KMeans
 
+from app.analytics.interactions import ALL_ROLES, ROLE_SPREAD_PRIOR
 from app.ddragon import ddragon
 
 
@@ -32,6 +33,21 @@ def _weighted_pair_map(df: pd.DataFrame) -> dict[tuple[int, int], float]:
     agg = tmp.groupby(["champ_a", "champ_b"], as_index=False).agg(games=("games", "sum"), w=("_w", "sum"))
     return {
         (int(r["champ_a"]), int(r["champ_b"])): float(r["w"]) / max(1.0, float(r["games"])) * 100.0
+        for _, r in agg.iterrows()
+    }
+
+
+def _weighted_role_pair_map(df: pd.DataFrame) -> dict[tuple[int, str, int, str], float]:
+    """Games-weighted mean shrunk_delta (%) per (champ_a, role_a, champ_b, role_b)."""
+    if df.empty or "role_a" not in df.columns or "role_b" not in df.columns:
+        return {}
+    tmp = df[["champ_a", "role_a", "champ_b", "role_b", "games", "shrunk_delta"]].copy()
+    tmp["_w"] = tmp["shrunk_delta"].astype(float) * tmp["games"].astype(float)
+    agg = tmp.groupby(["champ_a", "role_a", "champ_b", "role_b"], as_index=False).agg(games=("games", "sum"), w=("_w", "sum"))
+    return {
+        (int(r["champ_a"]), str(r["role_a"]).upper(), int(r["champ_b"]), str(r["role_b"]).upper()): (
+            float(r["w"]) / max(1.0, float(r["games"])) * 100.0
+        )
         for _, r in agg.iterrows()
     }
 
@@ -195,6 +211,9 @@ class _DraftContext:
     enemy_roles: dict[int, str]
     node_map: dict[int, dict[str, Any]]
     ctr_map: dict[tuple[int, int], float]
+    ctr_role_map: dict[tuple[int, str, int, str], float]
+    blind_details: dict[int, dict[str, Any]]
+    role_spreads: dict[tuple[str, str], float]
     centroid: tuple[float, float] | None
     median_dist: float
 
@@ -238,24 +257,33 @@ def _counter_fit_score(cid: int, cand_role: str, ctx: _DraftContext) -> float:
     total = 0.0
     for e in ctx.enemies:
         e_role = (ctx.enemy_roles.get(e) or str(ctx.node_map.get(e, {}).get("role", ""))).upper()
-        weight = 1.5 if e_role == cand_role else 0.75
-        total += weight * ctx.ctr_map.get((cid, e), 0.0)
+        val = ctx.ctr_role_map.get((cid, cand_role, e, e_role))
+        total += val if val is not None else ctx.ctr_map.get((cid, e), 0.0)
     return total
 
 
-def _blind_safety_score(blind_val: Any, cand_role: str, ctx: _DraftContext) -> float:
-    unrevealed = max(0, 5 - len(ctx.enemies)) / 5.0
-    if blind_val is None or unrevealed <= 0.0:
+def _blind_safety_score(cid: int, blind_val: Any, cand_role: str, ctx: _DraftContext) -> float:
+    if blind_val is None or len(ctx.enemies) >= 5:
         return 0.0
-    lane_revealed = any(
-        (ctx.enemy_roles.get(e) or str(ctx.node_map.get(e, {}).get("role", ""))).upper() == cand_role
+    revealed_roles = {
+        (ctx.enemy_roles.get(e) or str(ctx.node_map.get(e, {}).get("role", ""))).upper()
         for e in ctx.enemies
-    )
-    weight = unrevealed * (0.45 if lane_revealed else 1.25)
-    return ((float(blind_val) - 50.0) / 50.0) * weight
+    }
+    champ_spreads = ctx.blind_details.get(cid, {}).get("role_spreads", {})
+    total_spread = 0.0
+    unrevealed_spread = 0.0
+    for r in ALL_ROLES:
+        prior_s = ctx.role_spreads.get((cand_role, r), ROLE_SPREAD_PRIOR.get((cand_role, r), 0.004))
+        champ_s = float(champ_spreads.get(r, 0.0)) / 100.0
+        eff_s = (0.65 * champ_s + 0.35 * prior_s) if champ_s > 0.0 else prior_s
+        total_spread += eff_s
+        if r not in revealed_roles:
+            unrevealed_spread += eff_s
+    unrevealed_share = unrevealed_spread / max(total_spread, 1e-6)
+    return ((float(blind_val) - 50.0) / 50.0) * 1.25 * unrevealed_share
 
 
-def recommend_draft_picks(  # noqa: PLR0913 - public API accepts optional role maps
+def recommend_draft_picks(  # noqa: PLR0913 - public API accepts optional role maps and empirical spreads
     allies: list[int],
     enemies: list[int],
     target_role: str | None,
@@ -266,6 +294,8 @@ def recommend_draft_picks(  # noqa: PLR0913 - public API accepts optional role m
     top_n: int = 8,
     ally_roles: dict[int, str] | None = None,
     enemy_roles: dict[int, str] | None = None,
+    blind_details: dict[int, dict[str, Any]] | None = None,
+    role_spread_matrix: dict[tuple[str, str], float] | None = None,
 ) -> list[dict[str, Any]]:
     """Unbiased Draft Fit recommender (no base win-rate bias)."""
     nodes = topology.get("nodes", [])
@@ -275,6 +305,7 @@ def recommend_draft_picks(  # noqa: PLR0913 - public API accepts optional role m
     banned = set(allies) | set(enemies)
     syn_map = _weighted_pair_map(synergy_df)
     ctr_map = _weighted_pair_map(counters_df)
+    ctr_role_map = _weighted_role_pair_map(counters_df)
     role_filter = (target_role or "ALL").upper()
     norm_ally_roles = {int(k): v.upper() for k, v in (ally_roles or {}).items() if v}
     norm_enemy_roles = {int(k): v.upper() for k, v in (enemy_roles or {}).items() if v}
@@ -287,6 +318,9 @@ def recommend_draft_picks(  # noqa: PLR0913 - public API accepts optional role m
         enemy_roles=norm_enemy_roles,
         node_map=node_map,
         ctr_map=ctr_map,
+        ctr_role_map=ctr_role_map,
+        blind_details=blind_details or {},
+        role_spreads=role_spread_matrix or ROLE_SPREAD_PRIOR,
         centroid=centroid,
         median_dist=median_dist,
     )
@@ -304,7 +338,7 @@ def recommend_draft_picks(  # noqa: PLR0913 - public API accepts optional role m
         ctr_score = _counter_fit_score(cid, cand_role, ctx)
         comp_fit_score = _spectral_comp_fit(n, ctx)
         blind_val = n.get("blindability")
-        blind_bonus = _blind_safety_score(blind_val, cand_role, ctx)
+        blind_bonus = _blind_safety_score(cid, blind_val, cand_role, ctx)
         total_score = syn_score + ctr_score + comp_fit_score + blind_bonus
 
         recs.append({
