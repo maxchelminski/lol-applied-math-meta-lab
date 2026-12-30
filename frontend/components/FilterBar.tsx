@@ -104,6 +104,28 @@ export function FilterBar({ showRole = true }: FilterBarProps) {
           </button>
         </div>
 
+        {/* Mobile navigation */}
+        <nav className="flex items-center gap-1 overflow-x-auto pb-2.5 md:hidden">
+          {navTab(
+            "/",
+            "Champions",
+            LayoutGrid,
+            pathname === "/" || pathname.startsWith("/champions")
+          )}
+          {navTab(
+            "/matchups/54/24",
+            "Matchups",
+            Swords,
+            pathname.startsWith("/matchups")
+          )}
+          {navTab(
+            "/spectral",
+            "Draft",
+            Network,
+            pathname.startsWith("/spectral")
+          )}
+        </nav>
+
         {/* Filter strip */}
         <div className="flex flex-wrap items-center gap-2 pb-3">
           {showRole && (

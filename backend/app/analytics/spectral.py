@@ -218,16 +218,10 @@ class _DraftContext:
     median_dist: float
 
 
-def _resolve_candidate_role(node: dict[str, Any], role_filter: str, taken_ally_roles: set[str]) -> str | None:
+def _resolve_candidate_role(node: dict[str, Any], role_filter: str) -> str | None:
     if role_filter != "ALL":
         return role_filter if role_filter in node.get("roles", [node["role"]]) else None
-    if not taken_ally_roles or len(taken_ally_roles) >= 5:
-        return str(node["role"])
-    candidates = [str(node["role"])] + [str(r) for r in node.get("roles", []) if str(r) != str(node["role"])]
-    for r in candidates:
-        if r.upper() not in taken_ally_roles:
-            return r.upper()
-    return None
+    return str(node["role"])
 
 
 def _build_centroid(allies: list[int], node_map: dict[int, dict[str, Any]]) -> tuple[tuple[float, float] | None, float]:
@@ -314,7 +308,6 @@ def recommend_draft_picks(  # noqa: PLR0913 - public API accepts optional role m
     role_filter = (target_role or "ALL").upper()
     norm_ally_roles = {int(k): v.upper() for k, v in (ally_roles or {}).items() if v}
     norm_enemy_roles = {int(k): v.upper() for k, v in (enemy_roles or {}).items() if v}
-    taken_ally_roles = set(norm_ally_roles.values())
     centroid, median_dist = _build_centroid(allies, node_map)
     ctx = _DraftContext(
         allies=allies,
@@ -335,7 +328,7 @@ def recommend_draft_picks(  # noqa: PLR0913 - public API accepts optional role m
         cid = int(n["champion_id"])
         if cid in banned:
             continue
-        cand_role = _resolve_candidate_role(n, role_filter, taken_ally_roles)
+        cand_role = _resolve_candidate_role(n, role_filter)
         if cand_role is None:
             continue
 

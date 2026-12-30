@@ -585,67 +585,33 @@ export default function SpectralPage() {
                   Ranks picks purely by draft fit: ally synergy + role-aware matchups + comp alignment + pick-order blind safety (no base win-rate bias).
                 </p>
               </div>
-              <div className="flex flex-wrap items-center gap-4">
-                <div className="flex items-center gap-2">
-                  <span className="text-[11px] font-medium uppercase tracking-wider text-zinc-500">
-                    Picking
-                  </span>
-                  <div className="inline-flex rounded-lg bg-[#07090e] border border-white/[0.07] p-0.5 text-xs">
-                    <button
-                      type="button"
-                      onClick={() => setPickingSide("ally")}
-                      className={`px-3 py-1.5 rounded-md font-medium transition-all cursor-pointer ${
-                        pickingSide === "ally"
-                          ? "bg-emerald-500/20 text-emerald-300 ring-1 ring-emerald-400/40"
-                          : "text-zinc-500 hover:text-zinc-200"
-                      }`}
-                    >
-                      Blue
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setPickingSide("enemy")}
-                      className={`px-3 py-1.5 rounded-md font-medium transition-all cursor-pointer ${
-                        pickingSide === "enemy"
-                          ? "bg-rose-500/20 text-rose-300 ring-1 ring-rose-400/40"
-                          : "text-zinc-500 hover:text-zinc-200"
-                      }`}
-                    >
-                      Red
-                    </button>
-                  </div>
-                </div>
-
-                <div className="flex items-center gap-2.5">
-                  <span className="text-[11px] font-medium uppercase tracking-wider text-zinc-500">
-                    Target Role
-                  </span>
-                  <div className="inline-flex rounded-lg bg-[#07090e] border border-white/[0.07] p-0.5 gap-0.5">
-                    {TARGET_ROLES.map((r) => {
-                      const active = targetRole === r.value;
-                      return (
-                        <button
-                          key={r.value}
-                          type="button"
-                          title={r.title}
-                          aria-label={r.title}
-                          aria-pressed={active}
-                          onClick={() => setTargetRole(r.value)}
-                          className={`flex h-8 w-8 items-center justify-center rounded-md transition-all cursor-pointer ${
-                            active
-                              ? "bg-emerald-500/20 ring-1 ring-emerald-400/40"
-                              : "hover:bg-white/[0.05]"
-                          }`}
-                        >
-                          <RoleIcon
-                            role={r.value}
-                            size={16}
-                            className={active ? "opacity-100 brightness-125" : "opacity-45 hover:opacity-80"}
-                          />
-                        </button>
-                      );
-                    })}
-                  </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <span className="text-[11px] font-medium uppercase tracking-wider text-zinc-500">
+                  Picking
+                </span>
+                <div className="inline-flex rounded-lg bg-[#07090e] border border-white/[0.07] p-0.5 text-xs">
+                  <button
+                    type="button"
+                    onClick={() => setPickingSide("ally")}
+                    className={`px-3 py-1.5 rounded-md font-medium transition-all cursor-pointer ${
+                      pickingSide === "ally"
+                        ? "bg-emerald-500/20 text-emerald-300 ring-1 ring-emerald-400/40"
+                        : "text-zinc-500 hover:text-zinc-200"
+                    }`}
+                  >
+                    Blue
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setPickingSide("enemy")}
+                    className={`px-3 py-1.5 rounded-md font-medium transition-all cursor-pointer ${
+                      pickingSide === "enemy"
+                        ? "bg-rose-500/20 text-rose-300 ring-1 ring-rose-400/40"
+                        : "text-zinc-500 hover:text-zinc-200"
+                    }`}
+                  >
+                    Red
+                  </button>
                 </div>
               </div>
             </div>
@@ -674,27 +640,57 @@ export default function SpectralPage() {
             </div>
 
             {/* Ranked Candidate Cards */}
-            <div>
-              <div className="mb-3">
-                <h3 className="inline-flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-zinc-300">
-                  {allies.length === 0 && enemies.length === 0 ? (
-                    "Optimal First Picks (Blind)"
-                  ) : (
-                    <>
-                      <span
-                        className={`h-2 w-2 rounded-full ${
-                          pickingSide === "ally" ? "bg-emerald-400" : "bg-rose-400"
-                        }`}
-                      />
-                      Recommended Picks · {pickingSide === "ally" ? "Blue Side" : "Red Side"}
-                    </>
-                  )}
-                </h3>
-                {allies.length === 0 && enemies.length === 0 && (
-                  <p className="text-[11px] text-zinc-500 mt-0.5">
-                    Prioritizes blind safety, team-comp flexibility, and multi-role flex value.
-                  </p>
-                )}
+            <div className="space-y-3">
+              <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+                <div className="flex flex-wrap items-center gap-3">
+                  <div className="inline-flex rounded-lg bg-[#07090e] border border-white/[0.07] p-0.5 gap-0.5">
+                    {TARGET_ROLES.map((r) => {
+                      const active = targetRole === r.value;
+                      return (
+                        <button
+                          key={r.value}
+                          type="button"
+                          title={r.title}
+                          aria-label={r.title}
+                          aria-pressed={active}
+                          onClick={() => setTargetRole(r.value)}
+                          className={`flex h-8 w-8 items-center justify-center rounded-md transition-all cursor-pointer ${
+                            active
+                              ? "bg-emerald-500/20 ring-1 ring-emerald-400/40"
+                              : "hover:bg-white/[0.05]"
+                          }`}
+                        >
+                          <RoleIcon
+                            role={r.value}
+                            size={16}
+                            className={active ? "opacity-100 brightness-125" : "opacity-45 hover:opacity-80"}
+                          />
+                        </button>
+                      );
+                    })}
+                  </div>
+                  <div>
+                    <h3 className="inline-flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-zinc-300">
+                      {allies.length === 0 && enemies.length === 0 ? (
+                        "Optimal First Picks (Blind)"
+                      ) : (
+                        <>
+                          <span
+                            className={`h-2 w-2 rounded-full ${
+                              pickingSide === "ally" ? "bg-emerald-400" : "bg-rose-400"
+                            }`}
+                          />
+                          Recommended Picks · {pickingSide === "ally" ? "Blue Side" : "Red Side"}
+                        </>
+                      )}
+                    </h3>
+                    {allies.length === 0 && enemies.length === 0 && (
+                      <p className="text-[11px] text-zinc-500 mt-0.5">
+                        Prioritizes blind safety, team-comp flexibility, and multi-role flex value.
+                      </p>
+                    )}
+                  </div>
+                </div>
               </div>
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
                 {recs.map((r) => (
