@@ -18,6 +18,7 @@ import {
 import { ArrowLeft, Loader2 } from "lucide-react";
 import { FilterBar } from "@/components/FilterBar";
 import { ItemWPATable } from "@/components/ItemWPATable";
+import { OfflaneCountersTable } from "@/components/OfflaneCountersTable";
 import { RoleIcon } from "@/components/RoleIcon";
 import { RuneTreePanel } from "@/components/RuneTreePanel";
 import { apiFetch, AsyncState, buildQuery, ChampionDetailResponse, ItemSlotRow, PairRow, RoleDistributionRow } from "@/lib/api";
@@ -682,6 +683,14 @@ export default function ChampionDetailPage() {
                 linkMatchup
               />
             </div>
+
+            {data.offlane_counters && data.offlane_counters.length > 0 && (
+              <OfflaneCountersTable
+                champId={champId}
+                myRole={filters.role !== "ALL" ? filters.role : data.champion.role}
+                rows={data.offlane_counters}
+              />
+            )}
           </div>
         )}
       </main>

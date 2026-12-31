@@ -14,6 +14,7 @@ from app.analytics.interactions import (
     compute_regularized_pairs,
     compute_role_spread_matrix,
     format_champion_pairs,
+    format_offlane_counters_by_role,
 )
 from app.analytics.mastery import compute_all_mastery_deltas_from_summary, compute_mastery_curve
 from app.analytics.scaling import compute_all_scaling_archetypes, compute_scaling_curve_from_aggs
@@ -465,6 +466,8 @@ def champion_detail(
     total_all_picks = float(parts_summary["games"].sum())
     pick_rate = round(n_games / max(1.0, total_all_picks / 10.0) * 100.0, 2)
     primary_role = str(parts_champ["role"].mode().iloc[0]) if not parts_champ.empty else "MID"
+    effective_role = f.role.upper() if f.role and f.role.upper() != "ALL" else primary_role.upper()
+    offlane_counters = format_offlane_counters_by_role(counters_all, champion_id, effective_role)
 
     result: dict[str, Any] = {
         "champion": {
@@ -497,6 +500,7 @@ def champion_detail(
         "synergies": best_synergies,
         "counters_strong": best_vs,
         "counters_weak": worst_vs,
+        "offlane_counters": offlane_counters,
     }
     champion_detail_cache.set(dkey, result)
     return result

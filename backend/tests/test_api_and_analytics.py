@@ -87,6 +87,9 @@ def test_champion_detail_and_contextual_wpa(client: TestClient) -> None:
     assert "counter_risk_pct" in d["champion"]
     assert "true_spread_pct" in d["champion"]
     assert len(d["champion"]["role_spreads"]) == 5
+    assert "offlane_counters" in d
+    assert len(d["offlane_counters"]) == 4
+    assert all(row["role"] != d["champion"]["role"].upper() for row in d["offlane_counters"])
     role_dist = d["role_distribution"]
     assert len(role_dist) >= 1
     for rr in role_dist:

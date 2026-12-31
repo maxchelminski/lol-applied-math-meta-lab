@@ -421,3 +421,50 @@ def format_champion_pairs(
     positive = sub[sub["shrunk_delta"] > 0].sort_values("shrunk_delta", ascending=False).head(limit)
     negative = sub[sub["shrunk_delta"] < 0].sort_values("shrunk_delta", ascending=True).head(limit)
     return _serialize(positive), _serialize(negative)
+
+
+def format_offlane_counters_by_role(
+    counters_all: pd.DataFrame,
+    champion_id: int,
+    my_role: str,
+    limit_per_sort: int = 12,
+) -> list[dict[str, Any]]:
+    """Return Lolalytics-style off-lane counter rows for every enemy role except my_role."""
+    role_key = my_role.upper()
+    if counters_all.empty or "role_a" not in counters_all.columns or "role_b" not in counters_all.columns:
+        return []
+    base = counters_all[
+        (counters_all["champ_a"] == champion_id)
+        & (counters_all["role_a"].str.upper() == role_key)
+        & (counters_all["role_b"].str.upper() != role_key)
+    ]
+    out: list[dict[str, Any]] = []
+    for enemy_role in ALL_ROLES:
+        if enemy_role == role_key:
+            continue
+        sub = base[base["role_b"].str.upper() == enemy_role]
+        if sub.empty:
+            out.append({"role": enemy_role, "matchups": []})
+            continue
+        qualified = sub[sub["games"] >= 10]
+        pool = qualified if len(qualified) >= 6 else sub
+        worst = pool.sort_values("shrunk_delta", ascending=True).head(limit_per_sort)
+        best = pool.sort_values("shrunk_delta", ascending=False).head(limit_per_sort)
+        played = pool.sort_values("games", ascending=False).head(limit_per_sort)
+        combined = pd.concat([worst, best, played], ignore_index=True).drop_duplicates(subset=["champ_b"])
+        matchups: list[dict[str, Any]] = []
+        for _, r in combined.iterrows():
+            cid = int(r["champ_b"])
+            meta = ddragon.get_champion(cid)
+            matchups.append({
+                "champion_id": cid,
+                "name": meta["name"],
+                "icon_url": meta["icon_url"],
+                "games": int(r["games"]),
+                "win_rate": round(float(r["raw_wr"]) * 100.0, 2),
+                "expected_wr": round(float(r["expected_wr"]) * 100.0, 2),
+                "raw_delta": round(float(r["raw_delta"]) * 100.0, 2),
+                "delta": round(float(r["shrunk_delta"]) * 100.0, 2),
+            })
+        out.append({"role": enemy_role, "matchups": matchups})
+    return out

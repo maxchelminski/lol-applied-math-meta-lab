@@ -122,6 +122,11 @@ export interface RoleDistributionRow {
   win_rate: number;
 }
 
+export interface OfflaneRoleCounters {
+  role: string;
+  matchups: PairRow[];
+}
+
 export interface ChampionDetailResponse {
   champion: {
     id: number;
@@ -169,6 +174,7 @@ export interface ChampionDetailResponse {
   synergies: PairRow[];
   counters_strong: PairRow[];
   counters_weak: PairRow[];
+  offlane_counters?: OfflaneRoleCounters[];
 }
 
 export interface SpectralNode {
