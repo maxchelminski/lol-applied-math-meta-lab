@@ -36,9 +36,11 @@ def _from_odds(o: np.ndarray) -> np.ndarray:
     return np.asarray(o_clip / (1.0 + o_clip), dtype=float)
 
 
-def _base_champ_stats(participants_df: pd.DataFrame) -> tuple[dict[tuple[int, str], float], dict[int, float], float]:
+def _base_champ_stats(
+    participants_df: pd.DataFrame,
+) -> tuple[dict[tuple[int, str], float], dict[int, float], dict[tuple[int, str], float], dict[int, float], float]:
     if participants_df.empty:
-        return {}, {}, 0.5
+        return {}, {}, {}, {}, 0.5
     if "games" in participants_df.columns and "wins" in participants_df.columns:
         total_games = float(participants_df["games"].sum())
         global_wr = float(participants_df["wins"].sum()) / max(1.0, total_games)
@@ -48,16 +50,19 @@ def _base_champ_stats(participants_df: pd.DataFrame) -> tuple[dict[tuple[int, st
         global_wr = float(participants_df["win"].astype(float).mean())
         g_champ = participants_df.groupby("champion_id", as_index=False).agg(games=("win", "count"), wins=("win", "sum"))
         g_role = participants_df.groupby(["champion_id", "role"], as_index=False).agg(games=("win", "count"), wins=("win", "sum"))
+    champ_games = {int(r["champion_id"]): float(r["games"]) for _, r in g_champ.iterrows()}
     champ_wr = {
         int(r["champion_id"]): float(r["wins"] + 25.0 * global_wr) / float(r["games"] + 25.0)
         for _, r in g_champ.iterrows()
     }
     role_wr: dict[tuple[int, str], float] = {}
+    role_games: dict[tuple[int, str], float] = {}
     for _, r in g_role.iterrows():
         cid, role, n = int(r["champion_id"]), str(r["role"]).upper(), float(r["games"])
         base = champ_wr.get(cid, global_wr)
+        role_games[(cid, role)] = n
         role_wr[(cid, role)] = float(r["wins"] + 25.0 * base) / (n + 25.0) if n >= MIN_ROLE_GAMES_FOR_BASE_WR else base
-    return role_wr, champ_wr, global_wr
+    return role_wr, champ_wr, role_games, champ_games, global_wr
 
 
 def compute_regularized_pairs(
@@ -69,7 +74,7 @@ def compute_regularized_pairs(
     same_role_only: bool = False,
 ) -> pd.DataFrame:
     """Compute Odds-Ratio normalized, Empirical Bayes regularized pairwise deltas."""
-    cols = ["champ_a", "role_a", "champ_b", "role_b", "games", "wins", "raw_wr", "expected_wr", "raw_delta", "shrunk_delta"]
+    cols = ["champ_a", "role_a", "champ_b", "role_b", "games", "wins", "raw_wr", "expected_wr", "raw_delta", "noise_var", "shrunk_delta"]
     if pair_df.empty:
         return pd.DataFrame(columns=cols)
 
@@ -86,7 +91,7 @@ def compute_regularized_pairs(
     if df.empty:
         return pd.DataFrame(columns=cols)
 
-    role_wr, champ_wr, global_wr = _base_champ_stats(participants_df)
+    role_wr, champ_wr, role_games, champ_games, global_wr = _base_champ_stats(participants_df)
     p_a = np.array(
         [role_wr.get((int(c), str(r).upper()), champ_wr.get(int(c), global_wr)) for c, r in zip(df["champ_a"], df["role_a"], strict=False)],
         dtype=float,
@@ -102,9 +107,22 @@ def compute_regularized_pairs(
     games_f = df["games"].astype(float).to_numpy()
     raw_wr = df["wins"].astype(float).to_numpy() / np.maximum(games_f, 1.0)
     raw_delta = raw_wr - exp_wr
+    na = np.array(
+        [role_games.get((int(c), str(r).upper()), champ_games.get(int(c), 100.0)) for c, r in zip(df["champ_a"], df["role_a"], strict=False)],
+        dtype=float,
+    )
+    nb = np.array(
+        [role_games.get((int(c), str(r).upper()), champ_games.get(int(c), 100.0)) for c, r in zip(df["champ_b"], df["role_b"], strict=False)],
+        dtype=float,
+    )
+    alpha_a = games_f / np.maximum(na + 25.0, games_f)
+    alpha_b = games_f / np.maximum(nb + 25.0, games_f)
+    dof_factor = np.clip(1.0 - alpha_a - alpha_b + 2.0 * alpha_a * alpha_b, 0.25, 1.0)
+    p_clip = np.clip(exp_wr, 0.05, 0.95)
     df["raw_wr"] = raw_wr
     df["expected_wr"] = exp_wr
     df["raw_delta"] = raw_delta
+    df["noise_var"] = (p_clip * (1.0 - p_clip) / np.maximum(games_f, 1.0)) * dof_factor
     role_matrix = compute_role_spread_matrix(df)
     low_cap, high_cap = (100.0, 5000.0) if relation == "counter" else (500.0, 8000.0)
     eff_prior = np.array(
@@ -172,8 +190,11 @@ def _frame_reml_ll(sub_df: pd.DataFrame, tau2_grid: np.ndarray | None = None) ->
         return None
     n = sub_df["games"].astype(float).to_numpy()
     d = sub_df["raw_delta"].astype(float).to_numpy()
-    p_exp = np.clip(sub_df["expected_wr"].astype(float).to_numpy(), 0.05, 0.95)
-    v = (p_exp * (1.0 - p_exp)) / np.maximum(n, 1.0)
+    if "noise_var" in sub_df.columns:
+        v = np.maximum(sub_df["noise_var"].astype(float).to_numpy(), 1e-8)
+    else:
+        p_exp = np.clip(sub_df["expected_wr"].astype(float).to_numpy(), 0.05, 0.95)
+        v = (p_exp * (1.0 - p_exp)) / np.maximum(n, 1.0)
     return _reml_loglik_grid(d, v, tau2_grid)
 
 

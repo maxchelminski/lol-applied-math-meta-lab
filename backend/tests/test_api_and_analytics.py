@@ -486,3 +486,20 @@ def test_mastery_cache_persistence_and_ttl(tmp_path: object) -> None:
     assert reloaded.get("p2") is None
     assert reloaded.prune_expired() >= 1
     reloaded.close()
+
+
+def test_regularized_pairs_noise_var_dof_adjustment() -> None:
+    import pandas as pd
+
+    parts_df = pd.DataFrame([
+        {"champion_id": 1, "role": "TOP", "games": 200, "wins": 100},
+        {"champion_id": 2, "role": "TOP", "games": 200, "wins": 100},
+    ])
+    pair_df = pd.DataFrame([
+        {"champ_a": 1, "role_a": "TOP", "champ_b": 2, "role_b": "TOP", "relation": "counter", "games": 50, "wins": 25},
+        {"champ_a": 2, "role_a": "TOP", "champ_b": 1, "role_b": "TOP", "relation": "counter", "games": 50, "wins": 25},
+    ])
+    out = compute_regularized_pairs(pair_df, parts_df, "counter", min_games=5)
+    assert "noise_var" in out.columns
+    naive = 0.25 / 50.0
+    assert all(float(v) < naive * 0.75 for v in out["noise_var"])
