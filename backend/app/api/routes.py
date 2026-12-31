@@ -193,9 +193,6 @@ def _refresh_metadata_fresh() -> dict[str, Any]:
             {"id": "all", "label": "All"},
             {"id": "ahead", "label": "Ahead"},
             {"id": "behind", "label": "Behind"},
-            {"id": "vs_tank", "label": "Vs Heavy AD"},
-            {"id": "vs_ap", "label": "Vs AP"},
-            {"id": "vs_healing", "label": "Vs Healing"},
         ],
     }
     metadata_cache.set("meta", result)

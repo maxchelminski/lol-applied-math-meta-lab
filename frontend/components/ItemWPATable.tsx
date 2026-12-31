@@ -22,9 +22,6 @@ const CONTEXT_OPTIONS: { value: string; label: string }[] = [
   { value: "all", label: "All" },
   { value: "ahead", label: "Ahead" },
   { value: "behind", label: "Behind" },
-  { value: "vs_tank", label: "Vs Heavy AD" },
-  { value: "vs_ap", label: "Vs AP" },
-  { value: "vs_healing", label: "Vs Healing" },
 ];
 
 // Display order: Start at top, then Item 1, Boots, Item 2..5

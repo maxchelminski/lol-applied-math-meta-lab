@@ -48,8 +48,15 @@ def compute_mastery_curve(participants_df: pd.DataFrame) -> dict[str, Any]:
         return {"floor_wr": None, "ceiling_wr": None, "mastery_delta": None, "buckets": []}
 
     col, spec = _select_source(participants_df)
-    base_wr = float(participants_df["win"].astype(float).mean())
-    df = participants_df[[col, "win"]].copy()
+    src = (
+        participants_df[participants_df["mastery_points"].fillna(0) > 0]
+        if col == "mastery_points"
+        else participants_df
+    )
+    if src.empty:
+        return {"floor_wr": None, "ceiling_wr": None, "mastery_delta": None, "buckets": []}
+    base_wr = float(src["win"].astype(float).mean())
+    df = src[[col, "win"]].copy()
     df["bucket"] = df[col].fillna(0).astype(int).map(lambda v: _label_for(v, spec))
     g = df.groupby("bucket", as_index=False).agg(games=("win", "count"), wins=("win", "sum"))
     by_label = {str(r["bucket"]): r for _, r in g.iterrows()}
@@ -100,8 +107,11 @@ def compute_all_mastery_deltas_from_summary(summary_df: pd.DataFrame) -> dict[in
         else summary_df
     )
     order = {lbl: idx for idx, (lbl, _, _) in enumerate([*POINTS_BUCKETS, *GAMES_BUCKETS])}
+    points_labels = {lbl for lbl, _, _ in POINTS_BUCKETS}
     out: dict[int, float | None] = {}
     for cid, grp in df.groupby("champion_id"):
+        if grp["bucket"].isin(points_labels).any():
+            grp = grp[grp["bucket"].isin(points_labels)]
         total = float(grp["games"].sum())
         base_wr = float(grp["wins"].sum()) / max(1.0, total)
         valid = []

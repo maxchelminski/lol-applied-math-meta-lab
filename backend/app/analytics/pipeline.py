@@ -12,8 +12,8 @@ import argparse
 import gc
 import logging
 
-from app.analytics.scaling import fit_scaling_model, score_scaling_with_model, train_and_score_scaling
-from app.analytics.wpa import fit_wpa_model, score_item_wpa_with_model, train_and_score_item_wpa
+from app.analytics.scaling import fit_scaling_oof_models, score_scaling_oof, train_and_score_scaling
+from app.analytics.wpa import fit_wpa_oof_models, score_item_wpa_oof, train_and_score_item_wpa
 from app.config import get_settings
 from app.storage.repository import BigQueryRepository, QueryFilters, get_repository
 
@@ -21,38 +21,38 @@ logger = logging.getLogger(__name__)
 
 
 def _run_bigquery_partitioned(repo: BigQueryRepository) -> None:
-    """Fit GBDT on bounded sample, then score and replace 1 match_date partition at a time."""
-    logger.info("Sampling item_events_scored for WPA fit (limit=400k)...")
+    """Fit 5-fold hash-OOF GBDT models on bounded sample, score 1 match_date partition at a time."""
+    logger.info("Sampling item_events_scored for 5-fold OOF WPA fit (limit=400k)...")
     item_sample = repo.fetch_training_sample("item_events_scored", limit=400_000)
-    wpa_model = fit_wpa_model(item_sample)
+    wpa_models = fit_wpa_oof_models(item_sample, n_folds=5)
     del item_sample
     gc.collect()
-    if wpa_model is not None:
+    if wpa_models:
         for d in repo.fetch_distinct_dates("item_events_scored"):
             day_df = repo.fetch_item_events(QueryFilters(start_date=d, end_date=d))
             if day_df.empty:
                 continue
-            scored = score_item_wpa_with_model(day_df, wpa_model)
+            scored = score_item_wpa_oof(day_df, wpa_models)
             repo.replace_partition("item_events_scored", d, scored)
-            logger.info("Scored item_events_scored partition %s (%d rows, wpa_std=%.4f)", d, len(scored), scored["wpa"].std())
+            logger.info("OOF scored item_events_scored %s (%d rows, wpa_std=%.4f)", d, len(scored), scored["wpa"].std())
             del day_df, scored
             gc.collect()
     else:
         logger.warning("Insufficient item samples; skipping WPA training.")
 
-    logger.info("Sampling scaling_minute_scored for scaling fit (limit=400k)...")
+    logger.info("Sampling scaling_minute_scored for 5-fold OOF scaling fit (limit=400k)...")
     sc_sample = repo.fetch_training_sample("scaling_minute_scored", limit=400_000)
-    sc_model = fit_scaling_model(sc_sample)
+    sc_models, sc_baselines = fit_scaling_oof_models(sc_sample, n_folds=5)
     del sc_sample
     gc.collect()
-    if sc_model is not None:
+    if sc_models:
         for d in repo.fetch_distinct_dates("scaling_minute_scored"):
             day_df = repo.fetch_scaling_minutes(QueryFilters(start_date=d, end_date=d))
             if day_df.empty:
                 continue
-            scored = score_scaling_with_model(day_df, sc_model)
+            scored = score_scaling_oof(day_df, sc_models, sc_baselines)
             repo.replace_partition("scaling_minute_scored", d, scored)
-            logger.info("Scored scaling_minute_scored partition %s (%d rows)", d, len(scored))
+            logger.info("OOF scored scaling_minute_scored %s (%d rows)", d, len(scored))
             del day_df, scored
             gc.collect()
     else:

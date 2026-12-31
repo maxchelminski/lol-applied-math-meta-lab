@@ -127,11 +127,17 @@ def _compute_embedding(
     n_clusters = min(6, max(2, n // 6))
     labels = KMeans(n_clusters=n_clusters, random_state=5, n_init=10).fit_predict(u_norm)
 
-    # Broad full-matrix synergy ranked to 0-100 percentile (avoids k-NN localization & zeroed components)
-    c_raw = np.mean(raw_vals, axis=1)
-    n_nodes = len(c_raw)
+    # Synergy consistency: low RMS spread across observed non-zero ally pairs = fits most comps
+    spreads = np.array(
+        [
+            float(np.sqrt(np.mean(row[row != 0.0] ** 2))) if np.any(row != 0.0) else 0.0
+            for row in raw_vals
+        ],
+        dtype=float,
+    )
+    n_nodes = len(spreads)
     centrality = (
-        (rankdata(c_raw, method="average") - 1.0) / max(1, n_nodes - 1) * 100.0
+        (1.0 - (rankdata(spreads, method="average") - 1.0) / max(1, n_nodes - 1)) * 100.0
         if n_nodes > 1
         else np.full(n_nodes, 50.0, dtype=float)
     )

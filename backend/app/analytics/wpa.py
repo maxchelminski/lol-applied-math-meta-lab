@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import logging
 import math
+import zlib
 from typing import Any, Literal
 
 import numpy as np
@@ -81,44 +82,57 @@ def _build_feature_matrix(df: pd.DataFrame) -> pd.DataFrame:
     return out
 
 
-def fit_wpa_model(sample_df: pd.DataFrame) -> HistGradientBoostingClassifier | None:
-    """Fit a game-state WP model on a bounded sample (1 row per match, 5-min bucket)."""
+def _match_fold(match_ids: pd.Series, n_folds: int = 5) -> np.ndarray:
+    """Deterministic hash fold per match_id for constant-RAM out-of-fold scoring."""
+    return np.array([zlib.crc32(str(m).encode("utf-8")) % n_folds for m in match_ids], dtype=int)
+
+
+def fit_wpa_oof_models(sample_df: pd.DataFrame, n_folds: int = 5) -> list[HistGradientBoostingClassifier]:
+    """Fit n_folds WP models on a bounded sample (strictly out-of-fold by match_id hash)."""
     if sample_df.empty:
-        return None
+        return []
     df = sample_df.reset_index(drop=True)
     y = df["win"].astype(int).to_numpy()
     if len(np.unique(y)) < 2 or len(df) < 50:
-        return None
+        return []
+    folds = _match_fold(df["match_id"], n_folds)
     rng = np.random.default_rng(42)
-    idx = np.arange(len(df))
-    sampled = _sample_one_per_match_bucket(df, idx, rng)
-    if len(np.unique(y[sampled])) < 2:
-        sampled = idx
-    X = _build_feature_matrix(df.iloc[sampled])
-    model = HistGradientBoostingClassifier(
-        max_depth=4,
-        max_iter=120,
-        learning_rate=0.05,
-        l2_regularization=3.0,
-        random_state=42,
-    )
-    model.fit(X, y[sampled])
-    return model
+    models: list[HistGradientBoostingClassifier] = []
+    for k in range(n_folds):
+        tr_idx = np.where(folds != k)[0]
+        if len(tr_idx) == 0 or len(np.unique(y[tr_idx])) < 2:
+            tr_idx = np.arange(len(df))
+        sampled = _sample_one_per_match_bucket(df, tr_idx, rng)
+        if len(np.unique(y[sampled])) < 2:
+            sampled = tr_idx
+        model = HistGradientBoostingClassifier(
+            max_depth=4,
+            max_iter=120,
+            learning_rate=0.05,
+            l2_regularization=3.0,
+            random_state=42 + k,
+        )
+        model.fit(_build_feature_matrix(df.iloc[sampled]), y[sampled])
+        models.append(model)
+    return models
 
 
-def score_item_wpa_with_model(df: pd.DataFrame, model: HistGradientBoostingClassifier) -> pd.DataFrame:
-    """Score one partition/batch in place with a pre-fit WP model."""
-    if df.empty:
+def score_item_wpa_oof(df: pd.DataFrame, models: list[HistGradientBoostingClassifier]) -> pd.DataFrame:
+    """Score one partition strictly out-of-fold using hash(match_id) % len(models)."""
+    if df.empty or not models:
         return df
     X = _build_feature_matrix(df)
     y = df["win"].astype(int).to_numpy()
-    wp_before = np.clip(model.predict_proba(X)[:, 1], 0.02, 0.98)
+    folds = _match_fold(df["match_id"], len(models))
+    wp_before = np.full(len(df), 0.5, dtype=float)
+    for k, model in enumerate(models):
+        mask = folds == k
+        if np.any(mask):
+            wp_before[mask] = np.clip(model.predict_proba(X.iloc[mask])[:, 1], 0.02, 0.98)
     raw_wpa = y.astype(float) - wp_before
-    slot_means = pd.Series(raw_wpa, index=df.index).groupby(df["slot_index"]).transform("mean").to_numpy()
-    centered_wpa = raw_wpa - slot_means
     df["wp_before"] = np.round(wp_before, 4)
-    df["wpa"] = np.round(centered_wpa, 4)
-    df["wp_after"] = np.round(np.clip(wp_before + centered_wpa, 0.01, 0.99), 4)
+    df["wpa"] = np.round(raw_wpa, 4)
+    df["wp_after"] = np.round(np.clip(wp_before + raw_wpa, 0.01, 0.99), 4)
     return df
 
 
@@ -367,7 +381,7 @@ def _rune_stat_entry(
     base_wr: float,
     total: int,
     min_sig_games: int = 20,
-    eb_prior: float = 40.0,
+    eb_prior: float = 100.0,
 ) -> dict[str, Any]:
     pick_share = games / max(1, total)
     wr = (wins / games) if games > 0 else 0.0
@@ -378,9 +392,9 @@ def _rune_stat_entry(
     else:
         se = math.sqrt(max(1e-6, base_wr * (1.0 - base_wr)) / games)
         z = (wr - base_wr) / se
-        if z >= 1.64 and wpa_val >= 0.005:
+        if z >= 1.96 and wpa_val >= 0.005:
             status = "strong"
-        elif z <= -1.64 and wpa_val <= -0.005:
+        elif z <= -1.96 and wpa_val <= -0.005:
             status = "weak"
         else:
             status = "neutral"
@@ -429,11 +443,13 @@ def _build_primary_trees(
         tid = int(tree["id"])
         tg, tw = tree_counts.get(tid, (0, 0.0))
         tree_entry = _rune_stat_entry(tree, tg, tw, base_wr, total, min_sig_games, eb_prior)
+        parent_wr = (tw / tg) if tg >= 20 else base_wr
         slots_out: list[list[dict[str, Any]]] = []
         for idx, slot_runes in enumerate(tree.get("slots", [])):
             counts = slot_counts[idx] if idx < len(slot_counts) else {}
+            row_base = base_wr if idx == 0 else parent_wr
             slots_out.append([
-                _rune_stat_entry(rm, *counts.get(int(rm["id"]), (0, 0.0)), base_wr, total, min_sig_games, eb_prior)
+                _rune_stat_entry(rm, *counts.get(int(rm["id"]), (0, 0.0)), row_base, total, min_sig_games, eb_prior)
                 for rm in slot_runes
             ])
         out.append({**tree_entry, "slots": slots_out})
@@ -461,9 +477,10 @@ def _build_secondary_trees_grid(
         for rid, (g, w) in c2.items():
             pg, pw = merged.get(rid, (0, 0.0))
             merged[rid] = (pg + g, pw + w)
+        parent_wr = (tw / tg) if tg >= 20 else base_wr
         minor_slots = [
             [
-                _rune_stat_entry(rm, *merged.get(int(rm["id"]), (0, 0.0)), base_wr, total, min_sig_games, eb_prior)
+                _rune_stat_entry(rm, *merged.get(int(rm["id"]), (0, 0.0)), parent_wr, total, min_sig_games, eb_prior)
                 for rm in slot_runes
             ]
             for slot_runes in tree.get("slots", [])[1:]
@@ -495,7 +512,7 @@ def _build_stat_shard_grid(
 def aggregate_rune_wpa(
     participants_df: pd.DataFrame,
     min_games: int = 15,
-    eb_prior: float = 40.0,
+    eb_prior: float = 100.0,
 ) -> dict[str, Any]:
     """Compute baseline-adjusted delta for keystones, secondary trees, rune trees, and stat shards."""
     if participants_df.empty:

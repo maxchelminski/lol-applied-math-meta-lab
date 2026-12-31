@@ -38,9 +38,6 @@ TIER_GROUPS: dict[str, list[str]] = {
 CONTEXT_CLAUSES: dict[str, str] = {
     "ahead": " AND game_state_context = 'ahead'",
     "behind": " AND game_state_context = 'behind'",
-    "vs_tank": " AND enemy_armor_heavy = TRUE",
-    "vs_ap": " AND enemy_ap_heavy = TRUE",
-    "vs_healing": " AND enemy_healing_heavy = TRUE",
 }
 
 _LIVE_MATCH_ID_RE = re.compile(r"^[A-Z0-9]+_\d{8,}$")

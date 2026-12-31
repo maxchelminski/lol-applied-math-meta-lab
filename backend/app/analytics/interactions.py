@@ -23,7 +23,6 @@ from app.ddragon import ddragon
 
 ALL_ROLES = ["TOP", "JUNGLE", "MID", "BOT", "SUPPORT"]
 MIN_ROLE_GAMES_FOR_SPREAD = 40
-MIN_TOTAL_GAMES_FOR_BLIND = 150
 MIN_ROLE_GAMES_FOR_BASE_WR = 15
 
 
@@ -227,8 +226,7 @@ def compute_blindability_details(
         return {}
     matrix = role_spread_matrix or compute_role_spread_matrix(counters_all_roles_df)
     out: dict[int, dict[str, Any]] = {}
-    eligible_ids: list[int] = []
-    eligible_totals: list[float] = []
+    eligible_by_role: dict[str, list[tuple[int, float]]] = {}
 
     for cid, grp in counters_all_roles_df.groupby("champ_a"):
         cid_i = int(cid)
@@ -244,8 +242,7 @@ def compute_blindability_details(
         sigma_total = math.sqrt(sum(s**2 for s in sigmas))
 
         if (total_games / 5.0) >= 50.0 and sigmas:
-            eligible_ids.append(cid_i)
-            eligible_totals.append(sigma_total)
+            eligible_by_role.setdefault(my_role, []).append((cid_i, sigma_total))
             true_spread_pct: float | None = round(sigma_total * 100.0, 2)
             counter_risk_pct: float | None = round(float(norm.cdf(-counter_threshold / max(sigma_total, 1e-6))) * 100.0, 1)
         else:
@@ -259,10 +256,12 @@ def compute_blindability_details(
             "role_spreads": role_spreads,
         }
 
-    if eligible_ids:
-        n_el = len(eligible_ids)
-        ranks = rankdata(eligible_totals, method="average")
-        for idx, cid_i in enumerate(eligible_ids):
+    # Rank blindability strictly within each champion's own role (prevents Top vs ADC/Sup distortion)
+    for role_items in eligible_by_role.values():
+        n_el = len(role_items)
+        totals = [s for _, s in role_items]
+        ranks = rankdata(totals, method="average")
+        for idx, (cid_i, _) in enumerate(role_items):
             pct = (1.0 - (float(ranks[idx]) - 1.0) / max(1, n_el - 1)) * 100.0 if n_el > 1 else 50.0
             out[cid_i]["blindability"] = round(float(pct), 1)
     return out
