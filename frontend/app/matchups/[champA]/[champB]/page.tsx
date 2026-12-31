@@ -89,6 +89,7 @@ function MatchupSideControls({
   role,
   onRoleChange,
   champions,
+  allChampions,
   value,
   excludeId,
   onSelectChampion,
@@ -99,6 +100,7 @@ function MatchupSideControls({
   role: string;
   onRoleChange: (nextRole: string) => void;
   champions: { champion_id: number; name: string; icon_url: string }[];
+  allChampions: { champion_id: number; name: string; icon_url: string }[];
   value: number;
   excludeId: number;
   onSelectChampion: (id: number) => void;
@@ -150,6 +152,7 @@ function MatchupSideControls({
       </div>
       <ChampionPicker
         champions={champions}
+        allChampions={allChampions}
         value={value}
         excludeIds={[excludeId]}
         onSelect={onSelectChampion}
@@ -259,6 +262,10 @@ export default function MatchupPage() {
   const roleA = roleOverrideA || roster.find((c) => c.champion_id === champA)?.role || "";
   const roleB = roleOverrideB || roster.find((c) => c.champion_id === champB)?.role || "";
 
+  const allPickerChampions = useMemo(
+    () => roster.map((c) => ({ champion_id: c.champion_id, name: c.name, icon_url: c.icon_url })),
+    [roster]
+  );
   const pickerChampionsA = useMemo(() => toPickerOptions(roster, roleA), [roster, roleA]);
   const pickerChampionsB = useMemo(() => toPickerOptions(roster, roleB), [roster, roleB]);
 
@@ -309,6 +316,7 @@ export default function MatchupPage() {
               role={roleA}
               onRoleChange={handleSelectRoleA}
               champions={pickerChampionsA}
+              allChampions={allPickerChampions}
               value={champA}
               excludeId={champB}
               onSelectChampion={(id) => router.push(`/matchups/${id}/${champB}`)}
@@ -321,6 +329,7 @@ export default function MatchupPage() {
               role={roleB}
               onRoleChange={handleSelectRoleB}
               champions={pickerChampionsB}
+              allChampions={allPickerChampions}
               value={champB}
               excludeId={champA}
               onSelectChampion={(id) => router.push(`/matchups/${champA}/${id}`)}

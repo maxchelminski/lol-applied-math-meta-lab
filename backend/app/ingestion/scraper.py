@@ -10,7 +10,7 @@ import asyncio
 import datetime as dt
 import logging
 import random
-from collections import defaultdict
+from collections import defaultdict, deque
 from pathlib import Path
 from typing import Any
 
@@ -348,7 +348,10 @@ async def _collect_seeds(client: RiotAPIClient, region: str, seeds_target: int) 
     seeds: list[tuple[str, str]] = []
     for tier, divs in DISTRIBUTION.items():
         for div, pct in divs.items():
-            entries = await client.get_league_entries(region, tier, div, page=1)
+            page = random.randint(1, 25)
+            entries = await client.get_league_entries(region, tier, div, page=page)
+            if not entries and page != 1:
+                entries = await client.get_league_entries(region, tier, div, page=1)
             random.shuffle(entries)
             seeds.extend((e["puuid"], tier) for e in entries[: max(1, int(seeds_target * pct / 100.0))] if "puuid" in e)
     for tier, pct in APEX_DISTRIBUTION.items():
@@ -371,7 +374,7 @@ async def _discover_new_matches(
     seen: dict[str, str] = {}
     skipped = 0
     for puuid, tier in seeds:
-        for mid in await client.get_match_ids(region, puuid, count=10, start_time=start_time):
+        for mid in await client.get_match_ids(region, puuid, count=20, start_time=start_time):
             if mid in existing:
                 skipped += 1
                 continue
@@ -413,7 +416,32 @@ def _write_region_parquet(
     logger.info("Region %s complete: saved %d matches to %s", region, len(matches_buf), part_dir)
 
 
-async def scrape_region(
+async def _next_seeds(
+    client: RiotAPIClient,
+    region: str,
+    seeds_target: int,
+    bfs_queue: deque[tuple[str, str]] | None,
+    seen_puuids: set[str] | None,
+) -> list[tuple[str, str]]:
+    seeds: list[tuple[str, str]] = []
+    if bfs_queue is not None and seen_puuids is not None:
+        if len(seen_puuids) > 50_000:
+            seen_puuids.clear()
+        while bfs_queue and len(seeds) < seeds_target:
+            puuid, tier = bfs_queue.popleft()
+            if puuid not in seen_puuids:
+                seen_puuids.add(puuid)
+                seeds.append((puuid, tier))
+    if len(seeds) < seeds_target:
+        fresh = await _collect_seeds(client, region, seeds_target - len(seeds))
+        if seen_puuids is not None:
+            for puuid, _ in fresh:
+                seen_puuids.add(puuid)
+        seeds.extend(fresh)
+    return seeds
+
+
+async def scrape_region(  # noqa: PLR0913 - scraper entry accepts optional BFS state
     client: RiotAPIClient,
     region: str,
     seeds_target: int,
@@ -421,11 +449,15 @@ async def scrape_region(
     max_matches: int,
     out_dir: Path,
     existing_match_ids: set[str] | None = None,
+    *,
+    bfs_queue: deque[tuple[str, str]] | None = None,
+    seen_puuids: set[str] | None = None,
 ) -> int:
-    logger.info("Starting region=%s seeds=%d days=%d max_matches=%d", region, seeds_target, days_back, max_matches)
-    seeds = await _collect_seeds(client, region, seeds_target)
+    logger.info("Starting region=%s seeds=%d days=%d max_matches=%d (bfs_q=%d)", region, seeds_target, days_back, max_matches, len(bfs_queue) if bfs_queue is not None else 0)
+    seeds = await _next_seeds(client, region, seeds_target, bfs_queue, seen_puuids)
     seen = await _discover_new_matches(client, region, seeds, days_back, max_matches, existing_match_ids or set())
     matches_buf, parts_buf, items_buf, scaling_buf, pairs_buf = [], [], [], [], []
+    new_puuids: list[tuple[str, str]] = []
     for idx, (mid, tier) in enumerate(seen.items(), 1):
         match = await client.get_match(region, mid)
         if not match or match.get("info", {}).get("gameDuration", 0) < 900:
@@ -435,6 +467,8 @@ async def scrape_region(
         for prow in random.sample(p, min(2, len(p))):
             if prow["puuid"]:
                 prow["mastery_points"] = await client.get_champion_mastery_points(region, prow["puuid"], prow["champion_id"])
+        if bfs_queue is not None and seen_puuids is not None:
+            new_puuids.extend((prow["puuid"], tier) for prow in p if prow["puuid"] and prow["puuid"] not in seen_puuids)
         matches_buf.append(m)
         parts_buf.extend(p)
         items_buf.extend(it)
@@ -444,6 +478,10 @@ async def scrape_region(
             existing_match_ids.add(mid)
         if idx % 25 == 0:
             logger.info("Region %s: scraped %d/%d matches", region, idx, len(seen))
+    if bfs_queue is not None and new_puuids:
+        random.shuffle(new_puuids)
+        space = max(0, 5_000 - len(bfs_queue))
+        bfs_queue.extend(new_puuids[:space])
     if not matches_buf:
         logger.warning("Region %s produced 0 new matches", region)
         return 0
@@ -521,11 +559,32 @@ def load_scraped_parquet_into_bigquery(
         _prune_uploaded_parquet(parquet_dir, uploaded)
 
 
-async def _run_scrape_cycle(args: argparse.Namespace, settings: Any, regions: list[str], existing: set[str] | None) -> int:
+async def _run_scrape_cycle(
+    args: argparse.Namespace,
+    settings: Any,
+    regions: list[str],
+    existing: set[str] | None,
+    *,
+    bfs_queues: dict[str, deque[tuple[str, str]]] | None = None,
+    seen_puuids: dict[str, set[str]] | None = None,
+) -> int:
     client = RiotAPIClient(settings.riot_api_key)
     try:
         counts = await asyncio.gather(
-            *[scrape_region(client, r, args.seeds_per_region, args.days, args.max_matches_per_region, settings.resolved_parquet_dir, existing) for r in regions]
+            *[
+                scrape_region(
+                    client,
+                    r,
+                    args.seeds_per_region,
+                    args.days,
+                    args.max_matches_per_region,
+                    settings.resolved_parquet_dir,
+                    existing,
+                    bfs_queue=bfs_queues.get(r) if bfs_queues is not None else None,
+                    seen_puuids=seen_puuids.get(r) if seen_puuids is not None else None,
+                )
+                for r in regions
+            ]
         )
     finally:
         await client.close()
@@ -566,18 +625,20 @@ async def main() -> None:
         if args.load_bigquery and settings.gcp_project_id and settings.bq_dataset
         else None
     )
+    bfs_queues: dict[str, deque[tuple[str, str]]] = {r: deque() for r in regions}
+    seen_puuids: dict[str, set[str]] = {r: set() for r in regions}
     if args.loop_sleep_sec > 0:
         cycle = 0
         while True:
             cycle += 1
             logger.info("=== Starting continuous scrape cycle #%d ===", cycle)
             try:
-                await _run_scrape_cycle(args, settings, regions, existing)
+                await _run_scrape_cycle(args, settings, regions, existing, bfs_queues=bfs_queues, seen_puuids=seen_puuids)
             except Exception:  # noqa: BLE001 - top-level daemon loop must recover from transient cycle errors
                 logger.exception("Scrape cycle #%d failed; will retry after sleep", cycle)
             await asyncio.sleep(args.loop_sleep_sec)
     else:
-        await _run_scrape_cycle(args, settings, regions, existing)
+        await _run_scrape_cycle(args, settings, regions, existing, bfs_queues=bfs_queues, seen_puuids=seen_puuids)
 
 
 if __name__ == "__main__":

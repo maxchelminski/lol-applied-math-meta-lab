@@ -11,6 +11,7 @@ export interface ChampionPickerItem {
 
 export interface ChampionPickerProps {
   champions: ChampionPickerItem[];
+  allChampions?: ChampionPickerItem[];
   value?: number;
   onSelect: (championId: number) => void;
   placeholder?: string;
@@ -21,6 +22,7 @@ export interface ChampionPickerProps {
 
 export function ChampionPicker({
   champions,
+  allChampions,
   value,
   onSelect,
   placeholder = "Select champion…",
@@ -58,19 +60,24 @@ export function ChampionPicker({
   }, [open]);
 
   const selected = useMemo(
-    () => champions.find((c) => c.champion_id === value),
-    [champions, value]
+    () =>
+      (allChampions ?? champions).find((c) => c.champion_id === value) ??
+      champions.find((c) => c.champion_id === value),
+    [allChampions, champions, value]
   );
 
   const filtered = useMemo(() => {
     const excluded = new Set(excludeIds ?? []);
     const q = query.trim().toLowerCase();
-    return champions.filter((c) => {
-      if (excluded.has(c.champion_id)) return false;
-      if (!q) return true;
-      return c.name.toLowerCase().includes(q);
-    });
-  }, [champions, excludeIds, query]);
+    const source = q ? (allChampions ?? champions) : champions;
+    const dedup = new Map<number, ChampionPickerItem>();
+    for (const c of source) {
+      if (excluded.has(c.champion_id)) continue;
+      if (q && !c.name.toLowerCase().includes(q)) continue;
+      if (!dedup.has(c.champion_id)) dedup.set(c.champion_id, c);
+    }
+    return [...dedup.values()].sort((a, b) => a.name.localeCompare(b.name));
+  }, [allChampions, champions, excludeIds, query]);
 
   return (
     <div ref={rootRef} className={`relative ${className}`}>
