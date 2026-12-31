@@ -81,6 +81,47 @@ def _build_feature_matrix(df: pd.DataFrame) -> pd.DataFrame:
     return out
 
 
+def fit_wpa_model(sample_df: pd.DataFrame) -> HistGradientBoostingClassifier | None:
+    """Fit a game-state WP model on a bounded sample (1 row per match, 5-min bucket)."""
+    if sample_df.empty:
+        return None
+    df = sample_df.reset_index(drop=True)
+    y = df["win"].astype(int).to_numpy()
+    if len(np.unique(y)) < 2 or len(df) < 50:
+        return None
+    rng = np.random.default_rng(42)
+    idx = np.arange(len(df))
+    sampled = _sample_one_per_match_bucket(df, idx, rng)
+    if len(np.unique(y[sampled])) < 2:
+        sampled = idx
+    X = _build_feature_matrix(df.iloc[sampled])
+    model = HistGradientBoostingClassifier(
+        max_depth=4,
+        max_iter=120,
+        learning_rate=0.05,
+        l2_regularization=3.0,
+        random_state=42,
+    )
+    model.fit(X, y[sampled])
+    return model
+
+
+def score_item_wpa_with_model(df: pd.DataFrame, model: HistGradientBoostingClassifier) -> pd.DataFrame:
+    """Score one partition/batch in place with a pre-fit WP model."""
+    if df.empty:
+        return df
+    X = _build_feature_matrix(df)
+    y = df["win"].astype(int).to_numpy()
+    wp_before = np.clip(model.predict_proba(X)[:, 1], 0.02, 0.98)
+    raw_wpa = y.astype(float) - wp_before
+    slot_means = pd.Series(raw_wpa, index=df.index).groupby(df["slot_index"]).transform("mean").to_numpy()
+    centered_wpa = raw_wpa - slot_means
+    df["wp_before"] = np.round(wp_before, 4)
+    df["wpa"] = np.round(centered_wpa, 4)
+    df["wp_after"] = np.round(np.clip(wp_before + centered_wpa, 0.01, 0.99), 4)
+    return df
+
+
 def train_and_score_item_wpa(item_events_df: pd.DataFrame) -> pd.DataFrame:
     """Train out-of-fold game-state WP model (excluding items) and score W(d), ΔW(d)."""
     if item_events_df.empty:

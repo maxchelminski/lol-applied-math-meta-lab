@@ -441,6 +441,31 @@ class BigQueryRepository(AnalyticsRepository):
         job_config = self.bigquery.LoadJobConfig(write_disposition=self.bigquery.WriteDisposition.WRITE_TRUNCATE)
         self.client.load_table_from_dataframe(df, f"{self.project_id}.{self.dataset}.{table_name}", job_config=job_config).result()
 
+    def fetch_distinct_dates(self, table_name: str) -> list[str]:
+        if table_name not in ("item_events_scored", "scaling_minute_scored"):
+            msg = f"Unsupported partition table: {table_name}"
+            raise ValueError(msg)
+        sql = f"SELECT DISTINCT CAST(match_date AS STRING) AS d FROM {self._table(table_name)} ORDER BY d"  # noqa: S608 - allowlisted table name
+        df = self._run_query(sql, [])
+        return [str(v) for v in df["d"].tolist()] if not df.empty else []
+
+    def fetch_training_sample(self, table_name: str, limit: int = 400_000) -> pd.DataFrame:
+        if table_name not in ("item_events_scored", "scaling_minute_scored"):
+            msg = f"Unsupported sample table: {table_name}"
+            raise ValueError(msg)
+        sql = (
+            f"SELECT * FROM {self._table(table_name)} "  # noqa: S608 - allowlisted table name, parameterized limit
+            "WHERE match_date >= DATE_SUB(CURRENT_DATE(), INTERVAL 14 DAY) "
+            "ORDER BY FARM_FINGERPRINT(match_id) LIMIT @lim"
+        )
+        return self._run_query(sql, [self._param("lim", "INT64", limit)])
+
+    def replace_partition(self, table_name: str, match_date: str, df: pd.DataFrame) -> None:
+        part = match_date.replace("-", "")
+        dest = f"{self.project_id}.{self.dataset}.{table_name}${part}"
+        job_config = self.bigquery.LoadJobConfig(write_disposition=self.bigquery.WriteDisposition.WRITE_TRUNCATE)
+        self.client.load_table_from_dataframe(df, dest, job_config=job_config).result()
+
 
 _repo_instance: AnalyticsRepository | None = None
 

@@ -74,6 +74,57 @@ def _predict_oof_state_wp(df: pd.DataFrame) -> np.ndarray:
     return np.asarray(np.where(same_team, c_wp, 1.0 - c_wp), dtype=float)
 
 
+def fit_scaling_model(sample_df: pd.DataFrame) -> HistGradientBoostingClassifier | None:
+    """Fit a blind team-state WP model on 1 canonical row per (match_id, minute)."""
+    if sample_df.empty:
+        return None
+    canon = sample_df.drop_duplicates(subset=["match_id", "minute"]).reset_index(drop=True)
+    y_c = canon["actual_win"].astype(int).to_numpy()
+    if len(np.unique(y_c)) < 2 or len(canon) < 100:
+        return None
+    model = HistGradientBoostingClassifier(
+        max_depth=4,
+        max_iter=100,
+        learning_rate=0.06,
+        l2_regularization=2.5,
+        random_state=42,
+    )
+    model.fit(_build_scaling_features(canon), y_c)
+    return model
+
+
+def score_scaling_with_model(df: pd.DataFrame, model: HistGradientBoostingClassifier) -> pd.DataFrame:
+    """Score one partition/batch antisymmetrically using a pre-fit scaling WP model."""
+    if df.empty:
+        return df
+    canon = df.drop_duplicates(subset=["match_id", "minute"]).reset_index(drop=True)
+    wp_c = np.clip(model.predict_proba(_build_scaling_features(canon))[:, 1], 0.02, 0.98)
+    canon_map = canon[["match_id", "minute"]].copy()
+    canon_map["_canon_wp"] = wp_c
+    canon_map["_canon_win"] = canon["actual_win"].astype(int).to_numpy()
+    merged = df[["match_id", "minute", "actual_win"]].merge(canon_map, on=["match_id", "minute"], how="left")
+    same_team = merged["actual_win"].astype(int).to_numpy() == merged["_canon_win"].fillna(0).astype(int).to_numpy()
+    c_wp = merged["_canon_wp"].fillna(0.5).to_numpy(dtype=float)
+    wp_t = np.asarray(np.where(same_team, c_wp, 1.0 - c_wp), dtype=float)
+    y = df["actual_win"].astype(int).to_numpy()
+    df["expected_wp"] = np.round(wp_t, 4)
+    df["wp_t"] = np.round(wp_t, 4)
+    df["causal_power_residual"] = np.round(y.astype(float) - wp_t, 4)
+    df = df.sort_values(["match_id", "champion_id", "role", "minute"]).reset_index(drop=True)
+    grp = df.groupby(["match_id", "champion_id", "role"])
+    next_wp = grp["wp_t"].shift(-1)
+    next_min = grp["minute"].shift(-1)
+    has_next = next_wp.notna() & next_min.notna()
+    wp_next = np.where(has_next, next_wp.fillna(df["wp_t"]), df["wp_t"])
+    dt_min = np.where(has_next, (next_min.fillna(df["minute"]) - df["minute"]).clip(lower=1.0), 1.0)
+    raw_vel = np.where(has_next, np.clip((wp_next - df["wp_t"]) / dt_min, -0.15, 0.15), np.nan)
+    df["wp_t_plus_1"] = np.round(wp_next, 4)
+    vel_series = pd.Series(raw_vel, index=df.index)
+    role_min_base = vel_series.groupby([df["role"], df["minute"]]).transform("mean")
+    df["delta_wp_per_min"] = np.round((vel_series - role_min_base).fillna(0.0), 5)
+    return df
+
+
 def train_and_score_scaling(scaling_df: pd.DataFrame) -> pd.DataFrame:
     """Score leak-free ΔWP/min, dropping final frames instead of jumping to actual_win."""
     if scaling_df.empty:
