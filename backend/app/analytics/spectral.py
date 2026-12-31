@@ -291,6 +291,13 @@ def _unrevealed_spread_pct(cid: int, cand_role: str, revealed_roles: set[str], c
     return math.sqrt(var_sum)
 
 
+def _resolve_cand_blindability(node: dict[str, Any], cid: int, cand_role: str, ctx: _DraftContext) -> Any:
+    by_role = ctx.blind_details.get(cid, {}).get("by_role", {})
+    if cand_role in by_role:
+        return by_role[cand_role].get("blindability")
+    return node.get("blindability")
+
+
 def _compute_blind_bonuses(
     candidates: list[tuple[dict[str, Any], int, str]],
     revealed_roles: set[str],
@@ -302,7 +309,7 @@ def _compute_blind_bonuses(
     unrev: dict[int, float] = {}
     by_role: dict[str, list[float]] = {}
     for n, cid, cand_role in candidates:
-        if n.get("blindability") is None:
+        if _resolve_cand_blindability(n, cid, cand_role, ctx) is None:
             continue
         spread = _unrevealed_spread_pct(cid, cand_role, revealed_roles, ctx)
         unrev[cid] = spread
@@ -398,7 +405,7 @@ def recommend_draft_picks(  # noqa: PLR0913 - public API accepts optional role m
         )
         ctr_score = _counter_fit_score(cid, cand_role, ctx)
         comp_fit_score = _spectral_comp_fit(n, ctx)
-        blind_val = n.get("blindability")
+        blind_val = _resolve_cand_blindability(n, cid, cand_role, ctx)
         blind_bonus = blind_bonuses.get(cid, 0.0)
         total_score = syn_score + ctr_score + comp_fit_score + blind_bonus
 

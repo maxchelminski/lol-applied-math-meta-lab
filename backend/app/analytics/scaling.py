@@ -406,16 +406,20 @@ def compute_all_scaling_archetypes(scaling_df: pd.DataFrame, eb_prior: float = 8
         return {}
     x_col = "lvl" if "lvl" in scaling_df.columns else "minute"
     if "games" in scaling_df.columns and "val_mean" in scaling_df.columns:
-        if "role" in scaling_df.columns:
-            tmp = scaling_df.copy()
+        tmp = scaling_df.copy()
+        if x_col == "lvl":
+            tmp["lvl"] = tmp["lvl"].astype(int).clip(1, 18)
+        if "role" in tmp.columns or x_col == "lvl":
             tmp["_wval"] = tmp["games"].astype(float) * tmp["val_mean"].astype(float)
             g = tmp.groupby(["champion_id", x_col], as_index=False).agg(games=("games", "sum"), wval=("_wval", "sum"))
             g["val_mean"] = g["wval"] / g["games"].clip(lower=1)
         else:
-            g = scaling_df.copy()
+            g = tmp
     else:
         valid = scaling_df[scaling_df["delta_wp_per_min"] != 0.0]
-        src = valid if not valid.empty else scaling_df
+        src = (valid if not valid.empty else scaling_df).copy()
+        if x_col == "lvl":
+            src["lvl"] = src["lvl"].astype(int).clip(1, 18)
         g = src.groupby(["champion_id", x_col], as_index=False).agg(
             games=("delta_wp_per_min", "count"),
             val_mean=("delta_wp_per_min", "mean"),
