@@ -6,9 +6,6 @@ export interface RankBadgeProps {
   className?: string;
 }
 
-const CDRAGON_BASE =
-  "https://raw.communitydragon.org/latest/plugins/rcp-fe-lol-shared-components/global/default";
-
 const VALID_TIERS = new Set([
   "iron",
   "bronze",
@@ -40,7 +37,7 @@ function normalizeBaseTier(tier: string): { key: string; isAll: boolean; isPlus:
 
 export function RankBadge({ tier, size = 40, className = "" }: RankBadgeProps) {
   const { key, isAll } = normalizeBaseTier(tier);
-  const src = `${CDRAGON_BASE}/${key}.png`;
+  const src = `/ranks/${key}.png`;
 
   return (
     <span
