@@ -1,7 +1,8 @@
 "use client";
 
 import { useEffect, useMemo, useState } from "react";
-import { useParams, useRouter } from "next/navigation";
+import { useParams, useRouter, useSearchParams } from "next/navigation";
+import { Loader2 } from "lucide-react";
 import {
   Bar,
   BarChart,
@@ -209,18 +210,6 @@ function useMatchupData(champA: number, champB: number, q: string) {
   };
 }
 
-function pickNextRolePair(roster: ChampionMetaRow[], nextRole: string, champA: number, champB: number): [number, number] | null {
-  const pool = roster.filter((c) => c.role === nextRole);
-  const first = pool[0];
-  if (!first) return null;
-  const nextA = pool.find((c) => c.champion_id === champA)?.champion_id ?? first.champion_id;
-  const nextB =
-    pool.find((c) => c.champion_id === champB && c.champion_id !== nextA)?.champion_id ??
-    pool.find((c) => c.champion_id !== nextA)?.champion_id ??
-    first.champion_id;
-  return [nextA, nextB];
-}
-
 function buildCombinedScaling(data: MatchupResponse | null) {
   return (data?.scaling_a.points ?? []).map((pa, idx) => ({
     minute: pa.minute,
@@ -229,21 +218,27 @@ function buildCombinedScaling(data: MatchupResponse | null) {
   }));
 }
 
-function toPickerOptions(roster: ChampionMetaRow[], role: string) {
-  return roster
-    .filter((c) => !role || c.role === role)
-    .map((c) => ({ champion_id: c.champion_id, name: c.name, icon_url: c.icon_url }));
+function buildMatchupUrl(nextA: number, nextB: number, roleA: string, roleB: string): string {
+  const qs = new URLSearchParams();
+  if (roleA) qs.set("roleA", roleA);
+  if (roleB) qs.set("roleB", roleB);
+  const suffix = qs.toString();
+  return `/matchups/${nextA}/${nextB}${suffix ? `?${suffix}` : ""}`;
+}
+
+function resolveMatchupRole(paramRole: string | null, roster: ChampionMetaRow[], champId: number): string {
+  if (paramRole) return paramRole;
+  return roster.find((c) => c.champion_id === champId)?.role ?? "";
 }
 
 export default function MatchupPage() {
   const params = useParams<{ champA: string; champB: string }>();
+  const searchParams = useSearchParams();
   const router = useRouter();
   const champA = Number(params.champA);
   const champB = Number(params.champB);
   const { filters } = useFilters();
   const [roster, setRoster] = useState<ChampionMetaRow[]>([]);
-  const [roleOverrideA, setRoleOverrideA] = useState("");
-  const [roleOverrideB, setRoleOverrideB] = useState("");
 
   const q = buildQuery({
     start_date: filters.startDate,
@@ -258,33 +253,34 @@ export default function MatchupPage() {
       .catch(() => {});
   }, [q]);
 
-  const { data, loading } = useMatchupData(champA, champB, q);
-  const roleA = roleOverrideA || roster.find((c) => c.champion_id === champA)?.role || "";
-  const roleB = roleOverrideB || roster.find((c) => c.champion_id === champB)?.role || "";
+  const roleA = resolveMatchupRole(searchParams.get("roleA"), roster, champA);
+  const roleB = resolveMatchupRole(searchParams.get("roleB"), roster, champB);
+  const matchupQuery = buildQuery({
+    start_date: filters.startDate,
+    end_date: filters.endDate,
+    tier: filters.tier,
+    region: filters.region,
+    role_a: roleA || undefined,
+    role_b: roleB || undefined,
+  });
+
+  const { data, loading } = useMatchupData(champA, champB, matchupQuery);
 
   const allPickerChampions = useMemo(
     () => roster.map((c) => ({ champion_id: c.champion_id, name: c.name, icon_url: c.icon_url })),
     [roster]
   );
-  const pickerChampionsA = useMemo(() => toPickerOptions(roster, roleA), [roster, roleA]);
-  const pickerChampionsB = useMemo(() => toPickerOptions(roster, roleB), [roster, roleB]);
+
+  const navigateMatchup = (nextA: number, nextB: number, nextRoleA: string, nextRoleB: string) => {
+    router.push(buildMatchupUrl(nextA, nextB, nextRoleA, nextRoleB));
+  };
 
   const handleSelectRoleA = (nextRole: string) => {
-    setRoleOverrideA(nextRole);
-    setRoleOverrideB(nextRole);
-    const pair = pickNextRolePair(roster, nextRole, champA, champB);
-    if (pair && (pair[0] !== champA || pair[1] !== champB)) router.push(`/matchups/${pair[0]}/${pair[1]}`);
+    navigateMatchup(champA, champB, nextRole, !roleB || roleB === roleA ? nextRole : roleB);
   };
 
   const handleSelectRoleB = (nextRole: string) => {
-    setRoleOverrideB(nextRole);
-    const pool = roster.filter((c) => c.role === nextRole);
-    const first = pool[0];
-    if (!first) return;
-    if (!pool.some((c) => c.champion_id === champB)) {
-      const nextB = pool.find((c) => c.champion_id !== champA)?.champion_id ?? first.champion_id;
-      if (nextB !== champB) router.push(`/matchups/${champA}/${nextB}`);
-    }
+    navigateMatchup(champA, champB, roleA, nextRole);
   };
 
   const combinedScaling = buildCombinedScaling(data);
@@ -295,9 +291,17 @@ export default function MatchupPage() {
       <main className="max-w-[1380px] mx-auto px-5 sm:px-8 py-8 space-y-6">
         <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
           <div>
-            <h1 className="text-2xl font-semibold tracking-tight text-white">
-              Head-to-Head Matchup
-            </h1>
+            <div className="flex items-center gap-2.5">
+              <h1 className="text-2xl font-semibold tracking-tight text-white">
+                Head-to-Head Matchup
+              </h1>
+              {loading && data !== null && (
+                <span className="inline-flex items-center gap-1.5 rounded-full bg-white/[0.06] px-2.5 py-0.5 text-[11px] font-medium text-zinc-300">
+                  <Loader2 className="h-3 w-3 animate-spin text-emerald-400" />
+                  Updating…
+                </span>
+              )}
+            </div>
             <p className="text-[13px] text-zinc-400 mt-1">
               Odds-ratio expected win rate vs actual regularized outcome
             </p>
@@ -315,11 +319,11 @@ export default function MatchupPage() {
               scalingArchetype={data?.scaling_a.archetype}
               role={roleA}
               onRoleChange={handleSelectRoleA}
-              champions={pickerChampionsA}
+              champions={allPickerChampions}
               allChampions={allPickerChampions}
               value={champA}
               excludeId={champB}
-              onSelectChampion={(id) => router.push(`/matchups/${id}/${champB}`)}
+              onSelectChampion={(id) => navigateMatchup(id, champB, roleA, roleB)}
             />
             <MatchupSummaryStrip data={data} />
             <MatchupSideControls
@@ -328,11 +332,11 @@ export default function MatchupPage() {
               scalingArchetype={data?.scaling_b.archetype}
               role={roleB}
               onRoleChange={handleSelectRoleB}
-              champions={pickerChampionsB}
+              champions={allPickerChampions}
               allChampions={allPickerChampions}
               value={champB}
               excludeId={champA}
-              onSelectChampion={(id) => router.push(`/matchups/${champA}/${id}`)}
+              onSelectChampion={(id) => navigateMatchup(champA, id, roleA, roleB)}
             />
           </div>
         </section>

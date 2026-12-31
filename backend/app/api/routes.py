@@ -491,23 +491,30 @@ def champion_detail(
 
 
 @router.get("/matchups/{champ_a}/{champ_b}")
-def matchup_detail(
+def matchup_detail(  # noqa: PLR0913 - FastAPI query parameters
     champ_a: int,
     champ_b: int,
+    *,
     start_date: str | None = Query(None),
     end_date: str | None = Query(None),
     tier: str | None = Query("ALL"),
     region: str | None = Query("ALL"),
+    role_a: str | None = Query(None),
+    role_b: str | None = Query(None),
 ) -> dict[str, Any]:
     repo = get_repository()
+    ra = (role_a or "ALL").upper()
+    rb = (role_b or "ALL").upper()
     f = _filters(start_date, end_date, tier, region, "ALL")
+    fa = _filters(start_date, end_date, tier, region, ra)
+    fb = _filters(start_date, end_date, tier, region, rb)
 
     with ThreadPoolExecutor(max_workers=7) as pool:
         f_bundle = pool.submit(_get_pair_bundle, repo, start_date, end_date, tier, region)
-        f_sca_m = pool.submit(repo.fetch_scaling_minute_agg, f, champ_a)
-        f_sca_l = pool.submit(repo.fetch_scaling_level_agg, f, champ_a)
-        f_scb_m = pool.submit(repo.fetch_scaling_minute_agg, f, champ_b)
-        f_scb_l = pool.submit(repo.fetch_scaling_level_agg, f, champ_b)
+        f_sca_m = pool.submit(repo.fetch_scaling_minute_agg, fa, champ_a)
+        f_sca_l = pool.submit(repo.fetch_scaling_level_agg, fa, champ_a)
+        f_scb_m = pool.submit(repo.fetch_scaling_minute_agg, fb, champ_b)
+        f_scb_l = pool.submit(repo.fetch_scaling_level_agg, fb, champ_b)
         f_items = pool.submit(repo.fetch_matchup_item_events, f, champ_a, champ_b)
         f_tier = pool.submit(repo.fetch_matchup_tier_breakdown, f, champ_a, champ_b)
         bundle = f_bundle.result()
@@ -520,7 +527,12 @@ def matchup_detail(
     pair_all = bundle["pair_all"]
     pair_counter = pair_all[pair_all["relation"] == "counter"] if not pair_all.empty else pair_all
     counters_df = compute_regularized_pairs(pair_counter, parts_all, "counter", min_games=1, same_role_only=False)
-    row = counters_df[(counters_df["champ_a"] == champ_a) & (counters_df["champ_b"] == champ_b)]
+    mask = (counters_df["champ_a"] == champ_a) & (counters_df["champ_b"] == champ_b)
+    if ra != "ALL" and "role_a" in counters_df.columns:
+        mask &= counters_df["role_a"].str.upper() == ra
+    if rb != "ALL" and "role_b" in counters_df.columns:
+        mask &= counters_df["role_b"].str.upper() == rb
+    row = counters_df[mask]
 
     if not row.empty:
         games_s = row["games"].astype(float)
