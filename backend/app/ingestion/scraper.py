@@ -446,6 +446,43 @@ async def _next_seeds(
     return seeds
 
 
+async def _enrich_match_mastery(
+    client: RiotAPIClient,
+    region: str,
+    participants: list[dict[str, Any]],
+    seed_puuids: set[str],
+    max_fetches: int = 2,
+) -> tuple[int, list[str]]:
+    """Populate cached mastery for all 10 players and fetch up to max_fetches uncached concurrently."""
+    hits = 0
+    uncached_seeds: list[dict[str, Any]] = []
+    uncached_others: list[dict[str, Any]] = []
+    for prow in participants:
+        puuid = prow.get("puuid")
+        if not puuid:
+            continue
+        cached = client.get_cached_mastery_points(puuid, prow["champion_id"])
+        if cached is not None:
+            prow["mastery_points"] = cached
+            hits += 1
+        elif puuid in seed_puuids:
+            uncached_seeds.append(prow)
+        else:
+            uncached_others.append(prow)
+    random.shuffle(uncached_others)
+    to_fetch = (uncached_seeds + uncached_others)[:max_fetches]
+    if not to_fetch:
+        return hits, []
+    maps = await asyncio.gather(*(client.fetch_player_mastery_map(region, prow["puuid"]) for prow in to_fetch))
+    newly_fetched: list[str] = []
+    for prow, mastery_map in zip(to_fetch, maps, strict=False):
+        if mastery_map:
+            prow["mastery_points"] = int(mastery_map.get(prow["champion_id"], 0))
+            hits += 1
+            newly_fetched.append(str(prow["puuid"]))
+    return hits, newly_fetched
+
+
 async def scrape_region(  # noqa: PLR0913 - scraper entry accepts optional BFS state
     client: RiotAPIClient,
     region: str,
@@ -460,20 +497,31 @@ async def scrape_region(  # noqa: PLR0913 - scraper entry accepts optional BFS s
 ) -> int:
     logger.info("Starting region=%s seeds=%d days=%d max_matches=%d (bfs_q=%d)", region, seeds_target, days_back, max_matches, len(bfs_queue) if bfs_queue is not None else 0)
     seeds = await _next_seeds(client, region, seeds_target, bfs_queue, seen_puuids)
+    seed_puuids = {puuid for puuid, _ in seeds}
     seen = await _discover_new_matches(client, region, seeds, days_back, max_matches, existing_match_ids or set())
     matches_buf, parts_buf, items_buf, scaling_buf, pairs_buf = [], [], [], [], []
-    new_puuids: list[tuple[str, str]] = []
+    priority_puuids: list[tuple[str, str]] = []
+    other_puuids: list[tuple[str, str]] = []
+    mastery_hits = 0
+    total_parts = 0
     for idx, (mid, tier) in enumerate(seen.items(), 1):
         match = await client.get_match(region, mid)
         if not match or match.get("info", {}).get("gameDuration", 0) < 900:
             continue
         m, p, it, sc, pr = parse_match_and_timeline(match, await client.get_timeline(region, mid), region, tier)
-        # Cap mastery lookups to 2 players/match so platform rate limits never bottleneck scraping
-        for prow in random.sample(p, min(2, len(p))):
-            if prow["puuid"]:
-                prow["mastery_points"] = await client.get_champion_mastery_points(region, prow["puuid"], prow["champion_id"])
+        hits, newly_fetched = await _enrich_match_mastery(client, region, p, seed_puuids, max_fetches=2)
+        mastery_hits += hits
+        total_parts += len(p)
         if bfs_queue is not None and seen_puuids is not None:
-            new_puuids.extend((prow["puuid"], tier) for prow in p if prow["puuid"] and prow["puuid"] not in seen_puuids)
+            fetched_set = set(newly_fetched)
+            for prow in p:
+                puuid = prow["puuid"]
+                if not puuid or puuid in seen_puuids:
+                    continue
+                if puuid in fetched_set:
+                    priority_puuids.append((puuid, tier))
+                else:
+                    other_puuids.append((puuid, tier))
         matches_buf.append(m)
         parts_buf.extend(p)
         items_buf.extend(it)
@@ -482,14 +530,17 @@ async def scrape_region(  # noqa: PLR0913 - scraper entry accepts optional BFS s
         if existing_match_ids is not None:
             existing_match_ids.add(mid)
         if idx % 25 == 0:
-            logger.info("Region %s: scraped %d/%d matches", region, idx, len(seen))
-    if bfs_queue is not None and new_puuids:
-        random.shuffle(new_puuids)
+            logger.info("Region %s: scraped %d/%d matches (mastery %.1f%%)", region, idx, len(seen), mastery_hits / max(1, total_parts) * 100.0)
+    if bfs_queue is not None:
+        random.shuffle(other_puuids)
+        for item in priority_puuids[: max(0, 5_000 - len(bfs_queue))]:
+            bfs_queue.appendleft(item)
         space = max(0, 5_000 - len(bfs_queue))
-        bfs_queue.extend(new_puuids[:space])
+        bfs_queue.extend(other_puuids[:space])
     if not matches_buf:
         logger.warning("Region %s produced 0 new matches", region)
         return 0
+    logger.info("Region %s mastery coverage: %.1f%% (%d/%d)", region, mastery_hits / max(1, total_parts) * 100.0, mastery_hits, total_parts)
     _write_region_parquet(out_dir, region, matches_buf, parts_buf, items_buf, scaling_buf, pairs_buf)
     return len(matches_buf)
 
@@ -533,7 +584,7 @@ def load_scraped_parquet_into_bigquery(
 ) -> None:
     """Upload daily live Parquet partitions to GCS (optional) and append to BigQuery."""
     from google.cloud import bigquery
-    from google.cloud import storage as gcs_storage  # type: ignore[attr-defined]  # google-cloud-storage namespace package
+    from google.cloud import storage as gcs_storage
 
     from app.storage.schema import TABLE_NAMES
 
@@ -564,7 +615,8 @@ def load_scraped_parquet_into_bigquery(
         _prune_uploaded_parquet(parquet_dir, uploaded)
 
 
-async def _run_scrape_cycle(
+async def _run_scrape_cycle(  # noqa: PLR0913 - passes persistent client and BFS state
+    client: RiotAPIClient,
     args: argparse.Namespace,
     settings: Any,
     regions: list[str],
@@ -573,26 +625,25 @@ async def _run_scrape_cycle(
     bfs_queues: dict[str, deque[tuple[str, str]]] | None = None,
     seen_puuids: dict[str, set[str]] | None = None,
 ) -> int:
-    client = RiotAPIClient(settings.riot_api_key)
-    try:
-        counts = await asyncio.gather(
-            *[
-                scrape_region(
-                    client,
-                    r,
-                    args.seeds_per_region,
-                    args.days,
-                    args.max_matches_per_region,
-                    settings.resolved_parquet_dir,
-                    existing,
-                    bfs_queue=bfs_queues.get(r) if bfs_queues is not None else None,
-                    seen_puuids=seen_puuids.get(r) if seen_puuids is not None else None,
-                )
-                for r in regions
-            ]
-        )
-    finally:
-        await client.close()
+    pruned = client.prune_mastery_cache()
+    if pruned:
+        logger.info("Pruned %d expired mastery cache entries", pruned)
+    counts = await asyncio.gather(
+        *[
+            scrape_region(
+                client,
+                r,
+                args.seeds_per_region,
+                args.days,
+                args.max_matches_per_region,
+                settings.resolved_parquet_dir,
+                existing,
+                bfs_queue=bfs_queues.get(r) if bfs_queues is not None else None,
+                seen_puuids=seen_puuids.get(r) if seen_puuids is not None else None,
+            )
+            for r in regions
+        ]
+    )
     total_new = sum(counts)
     logger.info("Scrape cycle complete: %d total new matches across %s", total_new, ",".join(regions))
     if args.load_duckdb:
@@ -632,18 +683,23 @@ async def main() -> None:
     )
     bfs_queues: dict[str, deque[tuple[str, str]]] = {r: deque() for r in regions}
     seen_puuids: dict[str, set[str]] = {r: set() for r in regions}
-    if args.loop_sleep_sec > 0:
-        cycle = 0
-        while True:
-            cycle += 1
-            logger.info("=== Starting continuous scrape cycle #%d ===", cycle)
-            try:
-                await _run_scrape_cycle(args, settings, regions, existing, bfs_queues=bfs_queues, seen_puuids=seen_puuids)
-            except Exception:  # noqa: BLE001 - top-level daemon loop must recover from transient cycle errors
-                logger.exception("Scrape cycle #%d failed; will retry after sleep", cycle)
-            await asyncio.sleep(args.loop_sleep_sec)
-    else:
-        await _run_scrape_cycle(args, settings, regions, existing, bfs_queues=bfs_queues, seen_puuids=seen_puuids)
+    mastery_cache_path = settings.resolved_parquet_dir.parent / "mastery_cache.sqlite"
+    client = RiotAPIClient(settings.riot_api_key, mastery_cache_path=mastery_cache_path)
+    try:
+        if args.loop_sleep_sec > 0:
+            cycle = 0
+            while True:
+                cycle += 1
+                logger.info("=== Starting continuous scrape cycle #%d ===", cycle)
+                try:
+                    await _run_scrape_cycle(client, args, settings, regions, existing, bfs_queues=bfs_queues, seen_puuids=seen_puuids)
+                except Exception:  # noqa: BLE001 - top-level daemon loop must recover from transient cycle errors
+                    logger.exception("Scrape cycle #%d failed; will retry after sleep", cycle)
+                await asyncio.sleep(args.loop_sleep_sec)
+        else:
+            await _run_scrape_cycle(client, args, settings, regions, existing, bfs_queues=bfs_queues, seen_puuids=seen_puuids)
+    finally:
+        await client.close()
 
 
 if __name__ == "__main__":

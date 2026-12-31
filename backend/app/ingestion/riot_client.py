@@ -3,8 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
+import sqlite3
 import time
+from collections import OrderedDict
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -55,14 +59,107 @@ class TokenBucket:
             await asyncio.sleep(wait_time)
 
 
-class RiotAPIClient:
-    """Multi-region Riot API client with per-routing-cluster rate limits and mastery cache."""
+class MasteryCache:
+    """Bounded in-memory LRU + optional SQLite persistent full-roster mastery cache."""
 
-    def __init__(self, api_key: str, max_retries: int = 4) -> None:
+    def __init__(
+        self,
+        db_path: Path | None = None,
+        *,
+        ttl_sec: int = 7 * 86_400,
+        max_mem_entries: int = 20_000,
+    ) -> None:
+        self.ttl_sec = ttl_sec
+        self.max_mem_entries = max_mem_entries
+        self._mem: OrderedDict[str, tuple[int, dict[int, int]]] = OrderedDict()
+        self._conn: sqlite3.Connection | None = None
+        if db_path is not None:
+            db_path.parent.mkdir(parents=True, exist_ok=True)
+            self._conn = sqlite3.connect(str(db_path))
+            self._conn.execute(
+                "CREATE TABLE IF NOT EXISTS player_mastery ("
+                "puuid TEXT PRIMARY KEY, "
+                "fetched_at INTEGER NOT NULL, "
+                "payload TEXT NOT NULL)"
+            )
+            self._conn.execute("CREATE INDEX IF NOT EXISTS idx_player_mastery_ts ON player_mastery (fetched_at)")
+            self._conn.commit()
+
+    def _remember(self, puuid: str, fetched_at: int, mastery_map: dict[int, int]) -> None:
+        self._mem[puuid] = (fetched_at, mastery_map)
+        self._mem.move_to_end(puuid)
+        while len(self._mem) > self.max_mem_entries:
+            self._mem.popitem(last=False)
+
+    def get(self, puuid: str) -> dict[int, int] | None:
+        now = int(time.time())
+        mem_entry = self._mem.get(puuid)
+        if mem_entry is not None:
+            fetched_at, mastery_map = mem_entry
+            if now - fetched_at <= self.ttl_sec:
+                self._mem.move_to_end(puuid)
+                return mastery_map
+            del self._mem[puuid]
+            return None
+        if self._conn is None:
+            return None
+        row = self._conn.execute(
+            "SELECT fetched_at, payload FROM player_mastery WHERE puuid = ?",
+            (puuid,),
+        ).fetchone()
+        if row is None:
+            return None
+        fetched_at_db, payload = int(row[0]), str(row[1])
+        if now - fetched_at_db > self.ttl_sec:
+            return None
+        raw = json.loads(payload)
+        parsed = {int(k): int(v) for k, v in raw.items()}
+        self._remember(puuid, fetched_at_db, parsed)
+        return parsed
+
+    def put(self, puuid: str, mastery_map: dict[int, int]) -> None:
+        now = int(time.time())
+        self._remember(puuid, now, mastery_map)
+        if self._conn is not None:
+            payload = json.dumps({str(k): v for k, v in mastery_map.items()}, separators=(",", ":"))
+            self._conn.execute(
+                "INSERT INTO player_mastery (puuid, fetched_at, payload) VALUES (?, ?, ?) "
+                "ON CONFLICT(puuid) DO UPDATE SET fetched_at = excluded.fetched_at, payload = excluded.payload",
+                (puuid, now, payload),
+            )
+            self._conn.commit()
+
+    def prune_expired(self) -> int:
+        cutoff = int(time.time()) - self.ttl_sec
+        expired_mem = [k for k, (ts, _) in self._mem.items() if ts < cutoff]
+        for k in expired_mem:
+            del self._mem[k]
+        if self._conn is None:
+            return len(expired_mem)
+        cur = self._conn.execute("DELETE FROM player_mastery WHERE fetched_at < ?", (cutoff,))
+        self._conn.commit()
+        return max(len(expired_mem), int(cur.rowcount or 0))
+
+    def close(self) -> None:
+        if self._conn is not None:
+            self._conn.close()
+            self._conn = None
+
+
+class RiotAPIClient:
+    """Multi-region Riot API client with per-routing-cluster rate limits and full-roster mastery cache."""
+
+    def __init__(
+        self,
+        api_key: str,
+        max_retries: int = 4,
+        *,
+        mastery_cache_path: Path | None = None,
+    ) -> None:
         self.api_key = api_key
         self.max_retries = max_retries
         self._limiters: dict[str, TokenBucket] = {}
-        self._mastery_cache: dict[tuple[str, int], int] = {}
+        self._mastery_cache = MasteryCache(mastery_cache_path)
         self._client = httpx.AsyncClient(
             headers={"X-Riot-Token": api_key},
             timeout=20.0,
@@ -75,7 +172,11 @@ class RiotAPIClient:
         return self._limiters[host_key]
 
     async def close(self) -> None:
+        self._mastery_cache.close()
         await self._client.aclose()
+
+    def prune_mastery_cache(self) -> int:
+        return self._mastery_cache.prune_expired()
 
     async def _get(self, host_key: str, url: str, params: dict[str, Any] | None = None) -> Any:
         limiter = self._limiter(host_key)
@@ -148,15 +249,31 @@ class RiotAPIClient:
         data = await self._get(routing, url)
         return data if isinstance(data, dict) else None
 
-    async def get_champion_mastery_points(self, platform: str, puuid: str, champion_id: int) -> int:
-        key = (puuid, champion_id)
-        if key in self._mastery_cache:
-            return self._mastery_cache[key]
+    def get_cached_mastery_points(self, puuid: str, champion_id: int) -> int | None:
+        cached = self._mastery_cache.get(puuid)
+        if cached is None:
+            return None
+        return int(cached.get(champion_id, 0))
+
+    async def fetch_player_mastery_map(self, platform: str, puuid: str) -> dict[int, int]:
+        cached = self._mastery_cache.get(puuid)
+        if cached is not None:
+            return cached
         url = (
             f"https://{platform}.api.riotgames.com/lol/champion-mastery/v4/"
-            f"champion-masteries/by-puuid/{puuid}/by-champion/{champion_id}"
+            f"champion-masteries/by-puuid/{puuid}"
         )
         data = await self._get(platform, url)
-        points = int((data or {}).get("championPoints", 0))
-        self._mastery_cache[key] = points
-        return points
+        if not isinstance(data, list):
+            return {}
+        mastery_map = {
+            int(entry["championId"]): int(entry.get("championPoints", 0))
+            for entry in data
+            if isinstance(entry, dict) and "championId" in entry
+        }
+        self._mastery_cache.put(puuid, mastery_map)
+        return mastery_map
+
+    async def get_champion_mastery_points(self, platform: str, puuid: str, champion_id: int) -> int:
+        mastery_map = await self.fetch_player_mastery_map(platform, puuid)
+        return int(mastery_map.get(champion_id, 0))

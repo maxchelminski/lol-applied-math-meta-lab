@@ -456,3 +456,33 @@ def test_synergy_role_isolation_flex_gating_and_continuous_scores() -> None:
     tf = compute_synergy_team_fit(pd.DataFrame(rows_syn), synergy_role_matrix=flat_mat)
     assert 45.0 <= tf[1] <= 55.0
     assert tf[2] < tf[1] - 20.0
+
+
+def test_mastery_cache_persistence_and_ttl(tmp_path: object) -> None:
+    import time
+    from pathlib import Path
+
+    from app.ingestion.riot_client import MasteryCache
+
+    assert isinstance(tmp_path, Path)
+    db_path = tmp_path / "mastery_cache.sqlite"
+    cache = MasteryCache(db_path, ttl_sec=10, max_mem_entries=2)
+    assert cache.get("p1") is None
+    cache.put("p1", {107: 42_000, 266: 12_300})
+    cache.put("p2", {81: 5_000})
+    cache.put("p3", {222: 9_000})  # evicts p1 from RAM, still persisted in SQLite
+    cache.close()
+
+    reloaded = MasteryCache(db_path, ttl_sec=10, max_mem_entries=2)
+    p1 = reloaded.get("p1")
+    assert p1 is not None
+    assert p1[107] == 42_000
+    assert p1.get(999, 0) == 0  # unplayed champion distinguishes from uncached None
+
+    # Force expiry and verify prune_expired cleans both RAM and SQLite
+    assert reloaded._conn is not None
+    reloaded._conn.execute("UPDATE player_mastery SET fetched_at = ? WHERE puuid = 'p2'", (int(time.time()) - 100,))
+    reloaded._conn.commit()
+    assert reloaded.get("p2") is None
+    assert reloaded.prune_expired() >= 1
+    reloaded.close()
