@@ -163,6 +163,10 @@ def test_matchup_deep_dive(client: TestClient) -> None:
     assert "points" in d["scaling_a"]
     assert "points" in d["scaling_b"]
 
+    r_roles = client.get("/api/v1/matchups/54/24?role_a=TOP&role_b=TOP")
+    assert r_roles.status_code == 200
+    assert r_roles.json()["champ_a"]["id"] == 54
+
 
 def test_spectral_and_draft_recommend(client: TestClient) -> None:
     r = client.get("/api/v1/spectral")

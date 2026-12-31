@@ -296,26 +296,56 @@ class AnalyticsRepository(ABC):
         )
         return self._run_query(sql, params)
 
-    def fetch_matchup_item_events(self, filters: QueryFilters, champ_a: int, champ_b: int) -> pd.DataFrame:
+    def fetch_matchup_item_events(
+        self,
+        filters: QueryFilters,
+        champ_a: int,
+        champ_b: int,
+        *,
+        role_a: str | None = None,
+        role_b: str | None = None,
+    ) -> pd.DataFrame:
         where, params = self._where_clause(filters, alias="ie", include_role=False)
         params.extend([self._param("champ_b", "INT64", champ_b), self._param("champ_a", "INT64", champ_a)])
+        extra = ""
+        if role_a and role_a.upper() != "ALL":
+            extra += f" AND pa.role = {self._placeholder('role_a')}"
+            params.append(self._param("role_a", "STRING", role_a.upper()))
+        if role_b and role_b.upper() != "ALL":
+            extra += f" AND pb.role = {self._placeholder('role_b')}"
+            params.append(self._param("role_b", "STRING", role_b.upper()))
         sql = (
             f"SELECT ie.* FROM {self._table('item_events_scored')} ie "  # noqa: S608 - parameterized where clause
             f"JOIN {self._table('participants')} pa ON pa.match_id = ie.match_id AND pa.champion_id = ie.champion_id "
             f"JOIN {self._table('participants')} pb ON pb.match_id = ie.match_id AND pb.team_id != pa.team_id "
             f"AND pb.champion_id = {self._placeholder('champ_b')} "
-            f"WHERE {where} AND ie.champion_id = {self._placeholder('champ_a')}"
+            f"WHERE {where} AND ie.champion_id = {self._placeholder('champ_a')}{extra}"
         )
         return self._run_query(sql, params)
 
-    def fetch_matchup_tier_breakdown(self, filters: QueryFilters, champ_a: int, champ_b: int) -> pd.DataFrame:
+    def fetch_matchup_tier_breakdown(
+        self,
+        filters: QueryFilters,
+        champ_a: int,
+        champ_b: int,
+        *,
+        role_a: str | None = None,
+        role_b: str | None = None,
+    ) -> pd.DataFrame:
         where, params = self._where_clause(filters, include_role=False)
         params.extend([self._param("champ_a", "INT64", champ_a), self._param("champ_b", "INT64", champ_b)])
+        extra = ""
+        if role_a and role_a.upper() != "ALL":
+            extra += f" AND role_a = {self._placeholder('role_a')}"
+            params.append(self._param("role_a", "STRING", role_a.upper()))
+        if role_b and role_b.upper() != "ALL":
+            extra += f" AND role_b = {self._placeholder('role_b')}"
+            params.append(self._param("role_b", "STRING", role_b.upper()))
         sql = (
             f"SELECT avg_tier, SUM(games) AS games, SUM(wins) AS wins "  # noqa: S608 - parameterized where clause
             f"FROM {self._table('pair_stats_daily')} "
             f"WHERE {where} AND relation = 'counter' "
-            f"AND champ_a = {self._placeholder('champ_a')} AND champ_b = {self._placeholder('champ_b')} "
+            f"AND champ_a = {self._placeholder('champ_a')} AND champ_b = {self._placeholder('champ_b')}{extra} "
             "GROUP BY avg_tier"
         )
         return self._run_query(sql, params)
