@@ -210,7 +210,7 @@ def test_direct_analytics_engines() -> None:
 def test_draft_blind_safety_unrevealed_spread() -> None:
     import pandas as pd
 
-    def _node(cid: int, role: str) -> dict[str, object]:
+    def _node(cid: int, role: str, *, blindable: float | None = 50.0) -> dict[str, object]:
         return {
             "champion_id": cid,
             "name": f"Champ{cid}",
@@ -219,7 +219,7 @@ def test_draft_blind_safety_unrevealed_spread() -> None:
             "roles": [role],
             "cluster_name": "Group 1",
             "win_rate": 50.0,
-            "blindability": 50.0,
+            "blindability": blindable,
             "centrality": 50.0,
             "fiedler": 0.0,
             "dim3": 0.0,
@@ -229,11 +229,11 @@ def test_draft_blind_safety_unrevealed_spread() -> None:
         _node(1, "TOP"),
         _node(2, "JUNGLE"),
         _node(3, "BOT"),
-        _node(101, "TOP"),
-        _node(102, "JUNGLE"),
-        _node(103, "MID"),
-        _node(104, "BOT"),
-        _node(105, "SUPPORT"),
+        _node(101, "TOP", blindable=None),
+        _node(102, "JUNGLE", blindable=None),
+        _node(103, "MID", blindable=None),
+        _node(104, "BOT", blindable=None),
+        _node(105, "SUPPORT", blindable=None),
     ]
     blind_details = {
         1: {"role_spreads": {"TOP": 1.70, "JUNGLE": 0.30, "MID": 0.30, "BOT": 0.30, "SUPPORT": 0.30}},
@@ -257,7 +257,7 @@ def test_draft_blind_safety_unrevealed_spread() -> None:
             [], [101], "ALL", {"nodes": nodes}, empty, empty, enemy_roles={101: "TOP"}, blind_details=blind_details
         )
     }
-    assert after_top[1] > b1[1] + 0.5
+    assert after_top[1] > b1[1] + 0.15
     assert after_top[1] > after_top[2]
 
     # All 5 enemies revealed: blind_bonus collapses to 0.0
@@ -365,3 +365,83 @@ def test_reml_matrix_flex_isolation_and_scaling_slope() -> None:
     ]
     assert classify_curve_shape(falling_pts) == "Falling"
     assert _robust_slope(falling_pts) < 0.0
+
+
+def test_synergy_role_isolation_flex_gating_and_continuous_scores() -> None:
+    import pandas as pd
+
+    from app.analytics.interactions import compute_blindability_details, compute_synergy_team_fit
+    from app.analytics.spectral import _participant_maps
+
+    # 1. Draft synergy lookup must respect (cand_role, ally_role) and never leak MID synergy into SUPPORT
+    nodes = [
+        {
+            "champion_id": 1,
+            "name": "Annie",
+            "icon_url": "",
+            "role": "MID",
+            "roles": ["MID", "SUPPORT"],
+            "cluster_name": "Group 1",
+            "win_rate": 50.0,
+            "blindability": 50.0,
+            "centrality": 50.0,
+            "fiedler": 0.0,
+            "dim3": 0.0,
+        },
+        {
+            "champion_id": 2,
+            "name": "Kaisa",
+            "icon_url": "",
+            "role": "BOT",
+            "roles": ["BOT"],
+            "cluster_name": "Group 1",
+            "win_rate": 50.0,
+            "blindability": 50.0,
+            "centrality": 50.0,
+            "fiedler": 0.0,
+            "dim3": 0.0,
+        },
+    ]
+    syn_df = pd.DataFrame([
+        {"champ_a": 1, "role_a": "MID", "champ_b": 2, "role_b": "BOT", "games": 200, "wins": 120, "expected_wr": 0.5, "raw_delta": 0.1, "shrunk_delta": 0.03},
+        {"champ_a": 1, "role_a": "SUPPORT", "champ_b": 2, "role_b": "BOT", "games": 200, "wins": 96, "expected_wr": 0.5, "raw_delta": -0.02, "shrunk_delta": -0.005},
+    ])
+    sup_recs = recommend_draft_picks([2], [], "SUPPORT", {"nodes": nodes}, syn_df, pd.DataFrame(), ally_roles={2: "BOT"})
+    assert sup_recs[0]["synergy_score"] < 0.0
+
+    # 2. Flex-role gating rejects low-WR and low-share off-roles
+    parts_df = pd.DataFrame([
+        {"champion_id": 54, "role": "TOP", "games": 1000, "wins": 510},
+        {"champion_id": 54, "role": "SUPPORT", "games": 250, "wins": 115},  # 46% WR (< 51 - 1.5) -> rejected
+        {"champion_id": 54, "role": "MID", "games": 250, "wins": 128},      # 51.2% WR & >=15% & >=200 -> accepted
+        {"champion_id": 54, "role": "JUNGLE", "games": 80, "wins": 42},     # < 200 games -> rejected
+    ])
+    _, _, _, flex = _participant_maps(parts_df)
+    assert flex[54] == {"TOP", "MID"}
+
+    # 3. Continuous blindability & Team Fit keep prior-only champions at 50 and push high-spread outliers lower
+    from app.analytics.interactions import ALL_ROLES
+
+    flat_mat = {(ra, rb): 0.008 for ra in ALL_ROLES for rb in ALL_ROLES}
+    rows_ctr = [
+        {"champ_a": 1, "role_a": "TOP", "champ_b": cb, "role_b": rb, "games": 60, "wins": 30, "expected_wr": 0.5, "raw_delta": 0.0, "shrunk_delta": 0.0}
+        for rb in ALL_ROLES
+        for cb in range(10, 12)
+    ] + [
+        {"champ_a": 2, "role_a": "TOP", "champ_b": cb, "role_b": "TOP", "games": 200, "wins": 100 + (20 if cb % 2 == 0 else -20), "expected_wr": 0.5, "raw_delta": 0.10 if cb % 2 == 0 else -0.10, "shrunk_delta": 0.0}
+        for cb in range(10, 18)
+    ]
+    bd = compute_blindability_details(pd.DataFrame(rows_ctr), role_spread_matrix=flat_mat)
+    assert 45.0 <= bd[1]["blindability"] <= 55.0
+    assert bd[2]["blindability"] < bd[1]["blindability"] - 20.0
+
+    rows_syn = [
+        {"champ_a": 1, "role_a": "BOT", "champ_b": cb, "role_b": "SUPPORT", "games": 60, "wins": 30, "expected_wr": 0.5, "raw_delta": 0.0, "shrunk_delta": 0.0}
+        for cb in range(20, 22)
+    ] + [
+        {"champ_a": 2, "role_a": "BOT", "champ_b": cb, "role_b": "SUPPORT", "games": 200, "wins": 100 + (18 if cb % 2 == 0 else -18), "expected_wr": 0.5, "raw_delta": 0.09 if cb % 2 == 0 else -0.09, "shrunk_delta": 0.0}
+        for cb in range(20, 28)
+    ]
+    tf = compute_synergy_team_fit(pd.DataFrame(rows_syn), synergy_role_matrix=flat_mat)
+    assert 45.0 <= tf[1] <= 55.0
+    assert tf[2] < tf[1] - 20.0

@@ -17,7 +17,7 @@ from typing import Any
 
 import numpy as np
 import pandas as pd
-from scipy.stats import norm, rankdata
+from scipy.stats import norm
 
 from app.ddragon import ddragon
 
@@ -105,23 +105,22 @@ def compute_regularized_pairs(
     df["raw_wr"] = raw_wr
     df["expected_wr"] = exp_wr
     df["raw_delta"] = raw_delta
-    if relation == "counter":
-        role_matrix = compute_role_spread_matrix(df)
-        eff_prior = np.array(
-            [
-                float(
-                    np.clip(
-                        0.25 / max(role_matrix.get((str(ra).upper(), str(rb).upper()), 0.008), 0.0015) ** 2,
-                        100.0,
-                        1500.0,
-                    )
+    role_matrix = compute_role_spread_matrix(df)
+    low_cap, high_cap = (100.0, 5000.0) if relation == "counter" else (500.0, 8000.0)
+    eff_prior = np.array(
+        [
+            float(
+                np.clip(
+                    0.25 / max(role_matrix.get((str(ra).upper(), str(rb).upper()), 0.008), 0.002) ** 2,
+                    low_cap,
+                    high_cap,
                 )
-                for ra, rb in zip(df["role_a"], df["role_b"], strict=False)
-            ],
-            dtype=float,
-        )
-    else:
-        eff_prior = np.full(len(df), prior_weight, dtype=float)
+            )
+            for ra, rb in zip(df["role_a"], df["role_b"], strict=False)
+        ],
+        dtype=float,
+    )
+    _ = prior_weight  # retained for signature compatibility; replaced by empirical role-pair EB prior
     df["shrunk_delta"] = (games_f / (games_f + eff_prior)) * raw_delta
     return df
 
@@ -187,20 +186,23 @@ def _cell_reml_ll(sub_df: pd.DataFrame) -> np.ndarray | None:
     return total_ll if has_data else None
 
 
-def compute_role_spread_matrix(counters_df: pd.DataFrame) -> dict[tuple[str, str], float]:
-    """Compute pure data-driven 5x5 (my_role, enemy_role) true spread matrix via penalized REML."""
-    if counters_df.empty or "role_a" not in counters_df.columns or "role_b" not in counters_df.columns:
+def compute_role_spread_matrix(pairs_df: pd.DataFrame) -> dict[tuple[str, str], float]:
+    """Compute mirror-deduplicated 5x5 (role_a, role_b) true spread matrix via penalized REML."""
+    if pairs_df.empty or "role_a" not in pairs_df.columns or "role_b" not in pairs_df.columns:
         return {(ra, rb): 0.008 for ra in ALL_ROLES for rb in ALL_ROLES}
     cell_lls: dict[tuple[str, str], np.ndarray] = {}
     global_ll = np.zeros_like(_TAU2_GRID)
     for ra in ALL_ROLES:
         for rb in ALL_ROLES:
-            sub = counters_df[(counters_df["role_a"] == ra) & (counters_df["role_b"] == rb)]
+            sub = pairs_df[(pairs_df["role_a"] == ra) & (pairs_df["role_b"] == rb)]
             ll_cell = _cell_reml_ll(sub)
             if ll_cell is None:
                 continue
             cell_lls[(ra, rb)] = ll_cell
-            global_ll += ll_cell
+            if ra < rb:
+                global_ll += ll_cell
+            elif ra == rb:
+                global_ll += 0.5 * ll_cell
     global_var = _map_tau2_from_ll(global_ll, prior_var=0.008**2, prior_log_sd=1.5)
     matrix: dict[tuple[str, str], float] = {}
     for ra in ALL_ROLES:
@@ -214,59 +216,57 @@ def compute_role_spread_matrix(counters_df: pd.DataFrame) -> dict[tuple[str, str
     return matrix
 
 
+def _continuous_spread_score(sigma_total: float, baseline: float, scale: float = 0.28) -> float:
+    """Signal-aware 0-100 score centered at 50 for role baseline (no rankdata noise inflation)."""
+    ratio_log = math.log(max(baseline, 1e-6) / max(sigma_total, 1e-6))
+    return round(float(np.clip(50.0 + 50.0 * math.tanh(ratio_log / scale), 0.0, 100.0)), 1)
+
+
 def _champ_role_spreads(
     grp: pd.DataFrame,
     my_role: str,
     matrix: dict[tuple[str, str], float],
+    *,
+    target_roles: list[str] | None = None,
+    prior_log_sd: float = 1.05,
 ) -> tuple[dict[str, float], list[float]]:
     role_spreads: dict[str, float] = {}
     sigmas: list[float] = []
-    for role in ALL_ROLES:
+    for role in target_roles or ALL_ROLES:
         prior_var = matrix.get((my_role, role), 0.008) ** 2
         r_grp = grp[grp["role_b"] == role]
         ll = _frame_reml_ll(r_grp) if not r_grp.empty else None
-        var_r = _map_tau2_from_ll(ll, prior_var=prior_var, prior_log_sd=0.65) if ll is not None else prior_var
+        var_r = _map_tau2_from_ll(ll, prior_var=prior_var, prior_log_sd=prior_log_sd) if ll is not None else prior_var
         sigma = math.sqrt(var_r)
         role_spreads[role] = round(sigma * 100.0, 2)
         sigmas.append(sigma)
     return role_spreads, sigmas
 
 
-def compute_synergy_team_fit(synergy_df: pd.DataFrame) -> dict[int, float]:
-    """REML-shrunk inverse synergy spread percentile per champion (low spread = high Team Fit)."""
+def compute_synergy_team_fit(
+    synergy_df: pd.DataFrame,
+    synergy_role_matrix: dict[tuple[str, str], float] | None = None,
+) -> dict[int, float]:
+    """Role-aware REML synergy Team Fit (0-100 continuous around role baseline)."""
     if synergy_df.empty:
         return {}
-    tmp = synergy_df[["champ_a", "champ_b", "games", "raw_delta", "expected_wr"]].copy()
-    tmp["_dw"] = tmp["raw_delta"].astype(float) * tmp["games"].astype(float)
-    tmp["_ew"] = tmp["expected_wr"].astype(float) * tmp["games"].astype(float)
-    agg = tmp.groupby(["champ_a", "champ_b"], as_index=False).agg(games=("games", "sum"), dw=("_dw", "sum"), ew=("_ew", "sum"))
-    games_f = agg["games"].astype(float).clip(lower=1.0)
-    agg["raw_delta"] = agg["dw"] / games_f
-    agg["expected_wr"] = agg["ew"] / games_f
-
-    champ_lls: dict[int, np.ndarray | None] = {}
-    global_ll = np.zeros_like(_TAU2_GRID)
-    for cid, grp in agg.groupby("champ_a"):
-        ll_c = _frame_reml_ll(grp)
-        champ_lls[int(cid)] = ll_c
-        if ll_c is not None:
-            global_ll += ll_c
-    global_var = _map_tau2_from_ll(global_ll, prior_var=0.008**2, prior_log_sd=1.5)
-    cids = sorted(champ_lls)
-    sigmas = [
-        math.sqrt(_map_tau2_from_ll(champ_lls[cid], prior_var=global_var, prior_log_sd=0.65))  # type: ignore[arg-type]  # guarded by is not None
-        if champ_lls[cid] is not None
-        else math.sqrt(global_var)
-        for cid in cids
-    ]
-    n_c = len(cids)
-    if n_c <= 1:
-        return {cid: 50.0 for cid in cids}
-    ranks = rankdata(sigmas, method="average")
-    return {
-        cids[i]: round((1.0 - (float(ranks[i]) - 1.0) / max(1, n_c - 1)) * 100.0, 1)
-        for i in range(n_c)
-    }
+    syn_matrix = synergy_role_matrix or compute_role_spread_matrix(synergy_df)
+    out: dict[int, float] = {}
+    for cid, grp in synergy_df.groupby("champ_a"):
+        cid_i = int(cid)
+        if "role_a" in grp.columns:
+            role_totals = grp.groupby("role_a")["games"].sum()
+            my_role = str(role_totals.idxmax()).upper() if not role_totals.empty else "MID"
+            role_grp = grp[grp["role_a"].str.upper() == my_role]
+        else:
+            my_role = "MID"
+            role_grp = grp
+        ally_roles = [r for r in ALL_ROLES if r != my_role]
+        _, sigmas = _champ_role_spreads(role_grp, my_role, syn_matrix, target_roles=ally_roles, prior_log_sd=1.05)
+        sigma_total = math.sqrt(sum(s**2 for s in sigmas))
+        baseline = math.sqrt(sum(syn_matrix.get((my_role, r), 0.005) ** 2 for r in ally_roles))
+        out[cid_i] = _continuous_spread_score(sigma_total, baseline)
+    return out
 
 
 def compute_blindability_details(
@@ -274,12 +274,11 @@ def compute_blindability_details(
     counter_threshold: float = 0.03,
     role_spread_matrix: dict[tuple[str, str], float] | None = None,
 ) -> dict[int, dict[str, Any]]:
-    """Compute penalized-REML 5-role draft spread & percentile blindability per champion."""
+    """Compute penalized-REML 5-role draft spread & continuous blindability per champion."""
     if counters_all_roles_df.empty:
         return {}
     matrix = role_spread_matrix or compute_role_spread_matrix(counters_all_roles_df)
     out: dict[int, dict[str, Any]] = {}
-    eligible_by_role: dict[str, list[tuple[int, float]]] = {}
 
     for cid, grp in counters_all_roles_df.groupby("champ_a"):
         cid_i = int(cid)
@@ -301,29 +300,22 @@ def compute_blindability_details(
         sigma_total = math.sqrt(sum(s**2 for s in sigmas))
 
         if (total_games / 5.0) >= 50.0 and sigmas:
-            eligible_by_role.setdefault(my_role, []).append((cid_i, sigma_total))
+            baseline = math.sqrt(sum(matrix.get((my_role, r), 0.008) ** 2 for r in ALL_ROLES))
+            blind_score: float | None = _continuous_spread_score(sigma_total, baseline)
             true_spread_pct: float | None = round(sigma_total * 100.0, 2)
             counter_risk_pct: float | None = round(float(norm.cdf(-counter_threshold / max(sigma_total, 1e-6))) * 100.0, 1)
         else:
+            blind_score = None
             true_spread_pct = None
             counter_risk_pct = None
 
         out[cid_i] = {
-            "blindability": None,
+            "blindability": blind_score,
             "counter_risk_pct": counter_risk_pct,
             "true_spread_pct": true_spread_pct,
             "role_spreads": role_spreads,
             "role_spreads_by_role": role_spreads_by_role,
         }
-
-    # Rank blindability strictly within each champion's own role (prevents Top vs ADC/Sup distortion)
-    for role_items in eligible_by_role.values():
-        n_el = len(role_items)
-        totals = [s for _, s in role_items]
-        ranks = rankdata(totals, method="average")
-        for idx, (cid_i, _) in enumerate(role_items):
-            pct = (1.0 - (float(ranks[idx]) - 1.0) / max(1, n_el - 1)) * 100.0 if n_el > 1 else 50.0
-            out[cid_i]["blindability"] = round(float(pct), 1)
     return out
 
 

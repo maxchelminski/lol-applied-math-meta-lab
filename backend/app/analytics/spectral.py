@@ -59,21 +59,27 @@ def _participant_maps(
         return {}, {}, {}, {}
     if "games" in participants_df.columns and "wins" in participants_df.columns:
         pg = participants_df.groupby("champion_id", as_index=False).agg(games=("games", "sum"), wins=("wins", "sum"))
-        rm = participants_df.groupby(["champion_id", "role"], as_index=False).agg(rg=("games", "sum"))
+        rm = participants_df.groupby(["champion_id", "role"], as_index=False).agg(rg=("games", "sum"), rwins=("wins", "sum"))
     else:
         pg = participants_df.groupby("champion_id", as_index=False).agg(games=("win", "count"), wins=("win", "sum"))
-        rm = participants_df.groupby(["champion_id", "role"], as_index=False)["win"].count().rename(columns={"win": "rg"})
+        rm = participants_df.groupby(["champion_id", "role"], as_index=False).agg(rg=("win", "count"), rwins=("win", "sum"))
     games_map = {int(r["champion_id"]): int(r["games"]) for _, r in pg.iterrows()}
     wr_map = {int(r["champion_id"]): round(float(r["wins"]) / max(1, int(r["games"])) * 100.0, 2) for _, r in pg.iterrows()}
     rm_sorted = rm.sort_values("rg", ascending=False)
-    role_map = {int(r["champion_id"]): str(r["role"]) for _, r in rm_sorted.drop_duplicates("champion_id").iterrows()}
+    primary_rows = rm_sorted.drop_duplicates("champion_id")
+    role_map = {int(r["champion_id"]): str(r["role"]) for _, r in primary_rows.iterrows()}
+    primary_wr_map = {
+        int(r["champion_id"]): float(r["rwins"]) / max(1, int(r["rg"])) * 100.0
+        for _, r in primary_rows.iterrows()
+    }
     flex_roles: dict[int, set[str]] = {
         cid: {r.upper()} for cid, r in role_map.items()
     }
     for _, r in rm.iterrows():
         cid, role, rg = int(r["champion_id"]), str(r["role"]).upper(), int(r["rg"])
+        role_wr = float(r["rwins"]) / max(1, rg) * 100.0
         total = max(1, games_map.get(cid, 1))
-        if rg >= 30 and (rg / total) >= 0.08:
+        if rg >= 200 and (rg / total) >= 0.15 and role_wr >= primary_wr_map.get(cid, 50.0) - 1.5:
             flex_roles.setdefault(cid, set()).add(role)
     return games_map, wr_map, role_map, flex_roles
 
@@ -240,10 +246,10 @@ def _build_centroid(allies: list[int], node_map: dict[int, dict[str, Any]]) -> t
 
 def _spectral_comp_fit(node: dict[str, Any], ctx: _DraftContext) -> float:
     if ctx.centroid is None:
-        base = 0.6 * ((float(node["centrality"]) - 50.0) / 50.0)
+        base = 0.25 * ((float(node["centrality"]) - 50.0) / 50.0)
         if not ctx.enemies:
             n_roles = len(node.get("roles", [node["role"]]))
-            flex_bonus = 0.55 if n_roles >= 3 else 0.35 if n_roles == 2 else 0.0
+            flex_bonus = 0.25 if n_roles >= 3 else 0.15 if n_roles == 2 else 0.0
             return base + flex_bonus
         return base
     d = math.hypot(float(node["fiedler"]) - ctx.centroid[0], float(node["dim3"]) - ctx.centroid[1])
@@ -255,8 +261,10 @@ def _counter_fit_score(cid: int, cand_role: str, ctx: _DraftContext) -> float:
     total = 0.0
     for e in ctx.enemies:
         e_role = (ctx.enemy_roles.get(e) or str(ctx.node_map.get(e, {}).get("role", ""))).upper()
-        val = ctx.ctr_role_map.get((cid, cand_role, e, e_role))
-        total += val if val is not None else ctx.ctr_map.get((cid, e), 0.0)
+        if ctx.ctr_role_map:
+            total += ctx.ctr_role_map.get((cid, cand_role, e, e_role), 0.0)
+        else:
+            total += ctx.ctr_map.get((cid, e), 0.0)
     return total
 
 
@@ -288,18 +296,27 @@ def _compute_blind_bonuses(
     revealed_roles: set[str],
     ctx: _DraftContext,
 ) -> dict[int, float]:
-    """Center unrevealed 5-role spread (%) against the candidate pool median (physical % WR units)."""
+    """Within-role unrevealed spread delta plus damped 25% cross-role B1 priority (% WR units)."""
     if len(ctx.enemies) >= len(ALL_ROLES) or not candidates:
         return {}
-    unrev = {
-        cid: _unrevealed_spread_pct(cid, cand_role, revealed_roles, ctx)
-        for n, cid, cand_role in candidates
-        if n.get("blindability") is not None
-    }
+    unrev: dict[int, float] = {}
+    by_role: dict[str, list[float]] = {}
+    for n, cid, cand_role in candidates:
+        if n.get("blindability") is None:
+            continue
+        spread = _unrevealed_spread_pct(cid, cand_role, revealed_roles, ctx)
+        unrev[cid] = spread
+        by_role.setdefault(cand_role, []).append(spread)
     if not unrev:
         return {}
-    median_unrev = float(np.median(list(unrev.values())))
-    return {cid: median_unrev - spread for cid, spread in unrev.items()}
+    role_medians = {r: float(np.median(vals)) for r, vals in by_role.items()}
+    global_median = float(np.median(list(role_medians.values())))
+    use_cross = len(role_medians) > 1
+    return {
+        cid: (role_medians[cand_role] - unrev[cid]) + (0.25 * (global_median - role_medians[cand_role]) if use_cross else 0.0)
+        for _, cid, cand_role in candidates
+        if cid in unrev
+    }
 
 
 def recommend_draft_picks(  # noqa: PLR0913 - public API accepts optional role maps and empirical spreads
@@ -322,7 +339,7 @@ def recommend_draft_picks(  # noqa: PLR0913 - public API accepts optional role m
         return []
     node_map = {int(n["champion_id"]): n for n in nodes}
     banned = set(allies) | set(enemies)
-    syn_map = _weighted_pair_map(synergy_df)
+    syn_role_map = _weighted_role_pair_map(synergy_df)
     ctr_map = _weighted_pair_map(counters_df)
     ctr_role_map = _weighted_role_pair_map(counters_df)
     role_filter = (target_role or "ALL").upper()
@@ -360,7 +377,15 @@ def recommend_draft_picks(  # noqa: PLR0913 - public API accepts optional role m
 
     recs: list[dict[str, Any]] = []
     for n, cid, cand_role in candidates:
-        syn_score = float(sum(syn_map.get((cid, a), 0.0) for a in allies))
+        syn_score = float(
+            sum(
+                syn_role_map.get(
+                    (cid, cand_role, a, (norm_ally_roles.get(a) or str(node_map.get(a, {}).get("role", ""))).upper()),
+                    0.0,
+                )
+                for a in allies
+            )
+        )
         ctr_score = _counter_fit_score(cid, cand_role, ctx)
         comp_fit_score = _spectral_comp_fit(n, ctx)
         blind_val = n.get("blindability")
