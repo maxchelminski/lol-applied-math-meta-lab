@@ -275,25 +275,38 @@ def _counter_fit_score(cid: int, cand_role: str, ctx: _DraftContext) -> float:
     return total
 
 
-def _blind_safety_score(cid: int, blind_val: Any, cand_role: str, ctx: _DraftContext) -> float:
-    if blind_val is None or len(ctx.enemies) >= 5:
+def _unrevealed_spread_pct(cid: int, cand_role: str, revealed_roles: set[str], ctx: _DraftContext) -> float:
+    """Remaining counter spread (%) across enemy roles not yet revealed, in quadrature."""
+    if len(revealed_roles) >= len(ALL_ROLES):
         return 0.0
-    revealed_roles = {
-        (ctx.enemy_roles.get(e) or str(ctx.node_map.get(e, {}).get("role", ""))).upper()
-        for e in ctx.enemies
-    }
     champ_spreads = ctx.blind_details.get(cid, {}).get("role_spreads", {})
-    total_spread = 0.0
-    unrevealed_spread = 0.0
+    var_sum = 0.0
     for r in ALL_ROLES:
-        prior_s = ctx.role_spreads.get((cand_role, r), 0.006)
-        champ_s = float(champ_spreads.get(r, 0.0)) / 100.0
-        eff_s = champ_s if champ_s > 0.0 else prior_s
-        total_spread += eff_s
-        if r not in revealed_roles:
-            unrevealed_spread += eff_s
-    unrevealed_share = unrevealed_spread / max(total_spread, 1e-6)
-    return ((float(blind_val) - 50.0) / 50.0) * 1.25 * unrevealed_share
+        if r in revealed_roles:
+            continue
+        champ_s = float(champ_spreads.get(r, 0.0))
+        eff_s = champ_s if champ_s > 0.0 else ctx.role_spreads.get((cand_role, r), 0.008) * 100.0
+        var_sum += eff_s * eff_s
+    return math.sqrt(var_sum)
+
+
+def _compute_blind_bonuses(
+    candidates: list[tuple[dict[str, Any], int, str]],
+    revealed_roles: set[str],
+    ctx: _DraftContext,
+) -> dict[int, float]:
+    """Center unrevealed 5-role spread (%) against the candidate pool median (physical % WR units)."""
+    if len(ctx.enemies) >= len(ALL_ROLES) or not candidates:
+        return {}
+    unrev = {
+        cid: _unrevealed_spread_pct(cid, cand_role, revealed_roles, ctx)
+        for n, cid, cand_role in candidates
+        if n.get("blindability") is not None
+    }
+    if not unrev:
+        return {}
+    median_unrev = float(np.median(list(unrev.values())))
+    return {cid: median_unrev - spread for cid, spread in unrev.items()}
 
 
 def recommend_draft_picks(  # noqa: PLR0913 - public API accepts optional role maps and empirical spreads
@@ -337,20 +350,28 @@ def recommend_draft_picks(  # noqa: PLR0913 - public API accepts optional role m
         median_dist=median_dist,
     )
 
-    recs: list[dict[str, Any]] = []
+    candidates: list[tuple[dict[str, Any], int, str]] = []
     for n in nodes:
         cid = int(n["champion_id"])
         if cid in banned:
             continue
         cand_role = _resolve_candidate_role(n, role_filter)
-        if cand_role is None:
-            continue
+        if cand_role is not None:
+            candidates.append((n, cid, cand_role))
 
+    revealed_roles = {
+        (norm_enemy_roles.get(e) or str(node_map.get(e, {}).get("role", ""))).upper()
+        for e in enemies
+    }
+    blind_bonuses = _compute_blind_bonuses(candidates, revealed_roles, ctx)
+
+    recs: list[dict[str, Any]] = []
+    for n, cid, cand_role in candidates:
         syn_score = float(sum(syn_map.get((cid, a), 0.0) for a in allies))
         ctr_score = _counter_fit_score(cid, cand_role, ctx)
         comp_fit_score = _spectral_comp_fit(n, ctx)
         blind_val = n.get("blindability")
-        blind_bonus = _blind_safety_score(cid, blind_val, cand_role, ctx)
+        blind_bonus = blind_bonuses.get(cid, 0.0)
         total_score = syn_score + ctr_score + comp_fit_score + blind_bonus
 
         recs.append({

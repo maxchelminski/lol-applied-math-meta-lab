@@ -401,6 +401,40 @@ function buildHeroKpis(c: ChampionDetailResponse["champion"]): HeroKpi[] {
   ];
 }
 
+function CounterSpreadStrip({ roleSpreads, ownRole }: { roleSpreads: Record<string, number>; ownRole: string }) {
+  const entries = ROLE_LIST.map((r) => ({ role: r, val: roleSpreads[r] ?? 0 })).filter((e) => e.val > 0);
+  if (entries.length === 0) return null;
+  const maxVal = Math.max(...entries.map((e) => e.val), 0.1);
+  const own = ownRole.toUpperCase();
+  return (
+    <div className="relative border-t border-white/[0.06] px-6 sm:px-7 py-3 flex flex-wrap items-center gap-x-5 gap-y-2 bg-[#07090e]/40">
+      <span className="text-[10px] font-medium uppercase tracking-wider text-zinc-500">
+        Counter Spread by Enemy Role
+      </span>
+      <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5">
+        {entries.map(({ role, val }) => {
+          const isOwn = role === own;
+          const pct = Math.min(100, (val / maxVal) * 100);
+          return (
+            <div key={role} className="flex items-center gap-1.5" title={`${formatRole(role)}: ±${val.toFixed(2)}% WR spread`}>
+              <RoleIcon role={role} size={14} />
+              <div className="w-14 h-1.5 rounded-full bg-white/[0.06] overflow-hidden">
+                <div
+                  className={`h-full rounded-full ${isOwn ? "bg-emerald-400" : "bg-sky-400/60"}`}
+                  style={{ width: `${pct}%` }}
+                />
+              </div>
+              <span className={`text-[11px] font-mono tabular-nums ${isOwn ? "text-zinc-200 font-medium" : "text-zinc-400"}`}>
+                ±{val.toFixed(2)}%
+              </span>
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
 function ChampionHero({
   data,
   activeRole,
@@ -459,6 +493,7 @@ function ChampionHero({
           ))}
         </div>
       </div>
+      <CounterSpreadStrip roleSpreads={c.role_spreads} ownRole={c.role} />
     </section>
   );
 }

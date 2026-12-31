@@ -205,3 +205,73 @@ def test_direct_analytics_engines() -> None:
     cond_slots, cond_count = aggregate_item_slots_conditioned(repo.fetch_item_events(f, champion_id=222), selected=None, min_games=10)
     assert len(cond_slots) == len(slots)
     assert cond_count > 0
+
+
+def test_draft_blind_safety_unrevealed_spread() -> None:
+    import pandas as pd
+
+    def _node(cid: int, role: str) -> dict[str, object]:
+        return {
+            "champion_id": cid,
+            "name": f"Champ{cid}",
+            "icon_url": "",
+            "role": role,
+            "roles": [role],
+            "cluster_name": "Group 1",
+            "win_rate": 50.0,
+            "blindability": 50.0,
+            "centrality": 50.0,
+            "fiedler": 0.0,
+            "dim3": 0.0,
+        }
+
+    nodes = [
+        _node(1, "TOP"),
+        _node(2, "JUNGLE"),
+        _node(3, "BOT"),
+        _node(101, "TOP"),
+        _node(102, "JUNGLE"),
+        _node(103, "MID"),
+        _node(104, "BOT"),
+        _node(105, "SUPPORT"),
+    ]
+    blind_details = {
+        1: {"role_spreads": {"TOP": 1.70, "JUNGLE": 0.30, "MID": 0.30, "BOT": 0.30, "SUPPORT": 0.30}},
+        2: {"role_spreads": {"TOP": 0.60, "JUNGLE": 0.60, "MID": 0.60, "BOT": 0.60, "SUPPORT": 0.60}},
+        3: {"role_spreads": {"TOP": 0.25, "JUNGLE": 0.25, "MID": 0.25, "BOT": 0.65, "SUPPORT": 0.65}},
+    }
+    empty = pd.DataFrame()
+
+    # B1 (no enemies): Bot & Jungle have lower 5-role unrevealed spread than Top
+    b1 = {
+        r["champion_id"]: r["blind_bonus"]
+        for r in recommend_draft_picks([], [], "ALL", {"nodes": nodes}, empty, empty, blind_details=blind_details)
+    }
+    assert b1[3] > b1[1]
+    assert b1[2] > b1[1]
+
+    # Enemy Top revealed: Top's remaining unrevealed spread plunges and overtakes Jungle's
+    after_top = {
+        r["champion_id"]: r["blind_bonus"]
+        for r in recommend_draft_picks(
+            [], [101], "ALL", {"nodes": nodes}, empty, empty, enemy_roles={101: "TOP"}, blind_details=blind_details
+        )
+    }
+    assert after_top[1] > b1[1] + 0.5
+    assert after_top[1] > after_top[2]
+
+    # All 5 enemies revealed: blind_bonus collapses to 0.0
+    full_enemy = {
+        r["champion_id"]: r["blind_bonus"]
+        for r in recommend_draft_picks(
+            [],
+            [101, 102, 103, 104, 105],
+            "ALL",
+            {"nodes": nodes},
+            empty,
+            empty,
+            enemy_roles={101: "TOP", 102: "JUNGLE", 103: "MID", 104: "BOT", 105: "SUPPORT"},
+            blind_details=blind_details,
+        )
+    }
+    assert all(v == 0.0 for v in full_enemy.values())
