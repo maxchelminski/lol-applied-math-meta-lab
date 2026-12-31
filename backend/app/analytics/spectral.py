@@ -246,15 +246,15 @@ def _build_centroid(allies: list[int], node_map: dict[int, dict[str, Any]]) -> t
 
 def _spectral_comp_fit(node: dict[str, Any], ctx: _DraftContext) -> float:
     if ctx.centroid is None:
-        base = 0.25 * ((float(node["centrality"]) - 50.0) / 50.0)
+        base = 0.12 * ((float(node["centrality"]) - 50.0) / 50.0)
         if not ctx.enemies:
             n_roles = len(node.get("roles", [node["role"]]))
-            flex_bonus = 0.25 if n_roles >= 3 else 0.15 if n_roles == 2 else 0.0
+            flex_bonus = 0.12 if n_roles >= 3 else 0.07 if n_roles == 2 else 0.0
             return base + flex_bonus
         return base
     d = math.hypot(float(node["fiedler"]) - ctx.centroid[0], float(node["dim3"]) - ctx.centroid[1])
     norm = max(-1.0, min(1.0, (ctx.median_dist - d) / ctx.median_dist))
-    return 0.8 * norm
+    return 0.15 * norm
 
 
 def _counter_fit_score(cid: int, cand_role: str, ctx: _DraftContext) -> float:
@@ -313,7 +313,17 @@ def _compute_blind_bonuses(
     global_median = float(np.median(list(role_medians.values())))
     use_cross = len(role_medians) > 1
     return {
-        cid: (role_medians[cand_role] - unrev[cid]) + (0.25 * (global_median - role_medians[cand_role]) if use_cross else 0.0)
+        cid: float(
+            np.clip(
+                0.35
+                * (
+                    (role_medians[cand_role] - unrev[cid])
+                    + (0.25 * (global_median - role_medians[cand_role]) if use_cross else 0.0)
+                ),
+                -0.60,
+                0.40,
+            )
+        )
         for _, cid, cand_role in candidates
         if cid in unrev
     }

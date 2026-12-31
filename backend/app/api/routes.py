@@ -269,6 +269,16 @@ def meta_overview(
     return _compute_meta_overview(start_date, end_date, tier, region, role, mkey, is_default)
 
 
+def _resolve_blind_for_role(blind_details: dict[int, dict[str, Any]], cid: int, role_filter: str) -> dict[str, Any]:
+    empty: dict[str, Any] = {"blindability": None, "counter_risk_pct": None, "true_spread_pct": None}
+    entry = blind_details.get(cid)
+    if not entry:
+        return empty
+    if role_filter == "ALL":
+        return entry
+    return dict(entry.get("by_role", {}).get(role_filter, empty))
+
+
 def _compute_meta_overview(
     start_date: str | None,
     end_date: str | None,
@@ -335,7 +345,7 @@ def _compute_meta_overview(
         wr = float(r["wins"]) / max(1, n_games) * 100.0
         pick_rate = (n_games / effective_matches) * 100.0
         sc = scaling_map.get(cid, {"archetype": "Flat", "slope": 0.0, "sparkline": []})
-        bd = blind_details.get(cid, {"blindability": None, "counter_risk_pct": None, "true_spread_pct": None})
+        bd = _resolve_blind_for_role(blind_details, cid, role_filter)
         node = node_map.get(cid, {})
         champs_out.append({
             "champion_id": cid,
@@ -431,7 +441,12 @@ def champion_detail(
     synergy_df = bundle["synergy_df"]
     counters_all = bundle["counters_all"]
     blind_details = bundle["blind_details"]
-    bd = blind_details.get(champion_id, {"blindability": None, "counter_risk_pct": None, "true_spread_pct": None, "role_spreads": {}})
+    bd_base = blind_details.get(champion_id, {"blindability": None, "counter_risk_pct": None, "true_spread_pct": None, "role_spreads": {}})
+    bd = (
+        bd_base.get("by_role", {}).get(f.role.upper(), bd_base)
+        if f.role and f.role.upper() != "ALL"
+        else bd_base
+    )
 
     topo = bundle["topo"]
     node: dict[str, Any] = next((n for n in topo.get("nodes", []) if n["champion_id"] == champion_id), {})
@@ -466,11 +481,7 @@ def champion_detail(
             "blindability": bd["blindability"],
             "counter_risk_pct": bd["counter_risk_pct"],
             "true_spread_pct": bd["true_spread_pct"],
-            "role_spreads": (
-                bd.get("role_spreads_by_role", {}).get(f.role.upper(), bd["role_spreads"])
-                if f.role and f.role.upper() != "ALL"
-                else bd["role_spreads"]
-            ),
+            "role_spreads": bd["role_spreads"],
             "centrality": node.get("centrality", 50.0),
             "cluster_name": node.get("cluster_name", "Generalist"),
             "fiedler": node.get("fiedler", 0.0),

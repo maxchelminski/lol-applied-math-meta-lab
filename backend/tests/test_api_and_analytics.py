@@ -257,7 +257,7 @@ def test_draft_blind_safety_unrevealed_spread() -> None:
             [], [101], "ALL", {"nodes": nodes}, empty, empty, enemy_roles={101: "TOP"}, blind_details=blind_details
         )
     }
-    assert after_top[1] > b1[1] + 0.15
+    assert after_top[1] > b1[1] + 0.05
     assert after_top[1] > after_top[2]
 
     # All 5 enemies revealed: blind_bonus collapses to 0.0
@@ -302,6 +302,8 @@ def test_reml_matrix_flex_isolation_and_scaling_slope() -> None:
     mat = compute_role_spread_matrix(pd.DataFrame(rows))
     assert len(mat) == 25
     assert all(v > 0.002 for v in mat.values())
+    for (ra, rb), val in mat.items():
+        assert abs(val - mat[(rb, ra)]) < 1e-12
 
     # 2. Flex-role candidate must not inherit its primary-role spread when evaluated off-role
     nodes = [
@@ -434,6 +436,8 @@ def test_synergy_role_isolation_flex_gating_and_continuous_scores() -> None:
     bd = compute_blindability_details(pd.DataFrame(rows_ctr), role_spread_matrix=flat_mat)
     assert 45.0 <= bd[1]["blindability"] <= 55.0
     assert bd[2]["blindability"] < bd[1]["blindability"] - 20.0
+    assert "TOP" in bd[1]["by_role"]
+    assert bd[1]["by_role"]["TOP"]["blindability"] == bd[1]["blindability"]
 
     rows_syn = [
         {"champ_a": 1, "role_a": "BOT", "champ_b": cb, "role_b": "SUPPORT", "games": 60, "wins": 30, "expected_wr": 0.5, "raw_delta": 0.0, "shrunk_delta": 0.0}
