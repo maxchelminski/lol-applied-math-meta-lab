@@ -1,7 +1,16 @@
 "use client";
 
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Calendar, ChevronLeft, ChevronRight } from "lucide-react";
+import { Calendar, Check, ChevronLeft, ChevronRight, Lock } from "lucide-react";
+import {
+  formatPatchSelectionLabel,
+  formatShortPatchDate,
+  getUnlockedPatches,
+  matchSelectedPatches,
+  PatchWindow,
+  togglePatchSelection,
+  UpcomingPatch,
+} from "@/lib/patches";
 
 export interface DateRangePickerProps {
   startDate: string;
@@ -109,6 +118,95 @@ function dayCellBtnClass(isDisabled: boolean, isEndpoint: boolean, inRange: bool
   return "text-zinc-300 hover:bg-white/[0.08] hover:text-white cursor-pointer";
 }
 
+function PatchPresetSidebar({
+  unlocked,
+  nextUpcoming,
+  selectedPatches,
+  startDate,
+  minDate,
+  currentDays,
+  onTogglePatch,
+  onSelectPreset,
+}: {
+  unlocked: readonly PatchWindow[];
+  nextUpcoming: UpcomingPatch | null;
+  selectedPatches: readonly string[];
+  startDate: string;
+  minDate?: string;
+  currentDays: number;
+  onTogglePatch: (id: string) => void;
+  onSelectPreset: (days: number | null) => void;
+}) {
+  const allKey = minDate ?? "";
+  const isAll = !startDate || startDate === allKey;
+  return (
+    <div className="flex w-[124px] flex-col border-r border-white/[0.07] bg-[#0b0e15] p-2">
+      <span className="px-2 pb-1 pt-1 text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
+        Patches
+      </span>
+      <div className="flex max-h-[150px] flex-col gap-1 overflow-y-auto pr-0.5">
+        {nextUpcoming && (
+          <button
+            type="button"
+            disabled
+            title={`Unlocks ${formatShortPatchDate(nextUpcoming.start)}, ${nextUpcoming.start.slice(0, 4)}`}
+            className="flex h-7 items-center justify-between rounded-md px-2 text-[11px] text-zinc-600 cursor-not-allowed"
+          >
+            <span className="inline-flex items-center gap-1 font-mono">
+              <Lock className="h-2.5 w-2.5" />
+              {nextUpcoming.id}
+            </span>
+            <span className="text-[10px]">{formatShortPatchDate(nextUpcoming.start)}</span>
+          </button>
+        )}
+        {unlocked.map((patch) => {
+          const active = selectedPatches.includes(patch.id);
+          return (
+            <button
+              key={patch.id}
+              type="button"
+              aria-pressed={active}
+              onClick={() => onTogglePatch(patch.id)}
+              className={`flex h-7 items-center justify-between rounded-md px-2 text-xs font-medium transition-colors cursor-pointer ${
+                active
+                  ? "bg-emerald-500/15 text-emerald-300 ring-1 ring-emerald-400/30"
+                  : "text-zinc-400 hover:bg-white/[0.06] hover:text-zinc-100"
+              }`}
+            >
+              <span className="font-mono">{patch.id}</span>
+              {active && <Check className="h-3 w-3 shrink-0" />}
+            </button>
+          );
+        })}
+      </div>
+
+      <span className="mt-2 border-t border-white/[0.07] px-2 pb-1 pt-2 text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
+        Presets
+      </span>
+      <div className="flex flex-col gap-1">
+        {PRESETS.map((p) => {
+          const isActive =
+            selectedPatches.length === 0 && (p.days === null ? isAll : !isAll && currentDays === p.days);
+          return (
+            <button
+              key={p.id}
+              type="button"
+              onClick={() => onSelectPreset(p.days)}
+              className={`flex h-7 items-center justify-between rounded-md px-2 text-xs font-medium transition-colors cursor-pointer ${
+                isActive
+                  ? "bg-emerald-500/15 text-emerald-300 ring-1 ring-emerald-400/30"
+                  : "text-zinc-400 hover:bg-white/[0.06] hover:text-zinc-100"
+              }`}
+            >
+              <span>{p.label}</span>
+            </button>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
 export function DateRangePicker({
   startDate,
   endDate,
@@ -179,6 +277,31 @@ export function DateRangePicker({
   }, [pendingStart, hoveredDate, endDate]);
 
   const currentDays = useMemo(() => diffDays(startDate, endDate), [startDate, endDate]);
+  const todayIso = toISO(new Date());
+  const { unlocked: unlockedPatches, nextUpcoming } = useMemo(
+    () => getUnlockedPatches(todayIso, maxDate),
+    [todayIso, maxDate]
+  );
+  const selectedPatches = useMemo(
+    () => matchSelectedPatches(startDate, endDate, unlockedPatches, minDate),
+    [startDate, endDate, unlockedPatches, minDate]
+  );
+  const triggerLabel = useMemo(() => {
+    const patchLabel = formatPatchSelectionLabel(selectedPatches);
+    if (patchLabel && startDate && endDate) {
+      return `${patchLabel} · ${diffDays(startDate, endDate)}d`;
+    }
+    return formatRangeLabel(startDate, endDate);
+  }, [selectedPatches, startDate, endDate]);
+
+  const handleTogglePatch = (patchId: string) => {
+    const next = togglePatchSelection(patchId, selectedPatches, unlockedPatches, minDate);
+    if (!next.start || !next.end) return;
+    onChange(next.start, next.end);
+    setViewDate(parseISO(next.end));
+    setPendingStart(null);
+    setHoveredDate(null);
+  };
 
   const handleDayClick = (iso: string) => {
     if (minDate && iso < minDate) return;
@@ -236,37 +359,22 @@ export function DateRangePicker({
       >
         <Calendar className="h-3.5 w-3.5 text-emerald-400 shrink-0" />
         <span className="font-mono tracking-tight whitespace-nowrap">
-          {formatRangeLabel(startDate, endDate)}
+          {triggerLabel}
         </span>
       </button>
 
       {open && (
         <div className="absolute left-0 top-[calc(100%+8px)] z-50 flex overflow-hidden rounded-xl border border-white/[0.12] bg-[#0d1017] shadow-2xl shadow-black/85">
-          {/* Quick Presets Column */}
-          <div className="flex w-[92px] flex-col gap-1 border-r border-white/[0.07] bg-[#0b0e15] p-2">
-            <span className="px-2 pb-1 pt-1 text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
-              Presets
-            </span>
-            {PRESETS.map((p) => {
-              const allKey = minDate ?? "";
-              const isAll = !startDate || startDate === allKey;
-              const isActive = p.days === null ? isAll : !isAll && currentDays === p.days;
-              return (
-                <button
-                  key={p.id}
-                  type="button"
-                  onClick={() => handlePreset(p.days)}
-                  className={`flex h-7 items-center justify-between rounded-md px-2.5 text-xs font-medium transition-colors cursor-pointer ${
-                    isActive
-                      ? "bg-emerald-500/15 text-emerald-300 ring-1 ring-emerald-400/30"
-                      : "text-zinc-400 hover:bg-white/[0.06] hover:text-zinc-100"
-                  }`}
-                >
-                  <span>{p.label}</span>
-                </button>
-              );
-            })}
-          </div>
+          <PatchPresetSidebar
+            unlocked={unlockedPatches}
+            nextUpcoming={nextUpcoming}
+            selectedPatches={selectedPatches}
+            startDate={startDate}
+            minDate={minDate}
+            currentDays={currentDays}
+            onTogglePatch={handleTogglePatch}
+            onSelectPreset={handlePreset}
+          />
 
           {/* Interactive Month Calendar */}
           <div className="w-[264px] p-3">
