@@ -381,7 +381,7 @@ class DDragonClient:
                 "id": item_id,
                 "name": f"Item {item_id}",
                 "gold": 0,
-                "slot_type": "completed",
+                "slot_type": "component",
                 "icon_url": self._item_icon(item_id),
             }
         return {

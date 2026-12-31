@@ -17,7 +17,7 @@ from typing import Any
 
 import numpy as np
 import pandas as pd
-from scipy.stats import norm
+from scipy.stats import norm, rankdata
 
 from app.ddragon import ddragon
 
@@ -127,39 +127,58 @@ def compute_regularized_pairs(
     return df
 
 
+def _cell_weighted_var(sub_df: pd.DataFrame) -> tuple[float | None, float]:
+    """Games-weighted mean within-champion variance inside one (role_a, role_b) cell."""
+    if sub_df.empty:
+        return None, 0.0
+    if "champ_a" not in sub_df.columns:
+        return _true_var_from_frame(sub_df), float(sub_df["games"].sum())
+    w_var_sum = 0.0
+    w_games_sum = 0.0
+    for _, cgrp in sub_df.groupby("champ_a"):
+        var_c = _true_var_from_frame(cgrp)
+        if var_c is None:
+            continue
+        ng = float(cgrp["games"].sum())
+        w_var_sum += var_c * ng
+        w_games_sum += ng
+    if w_games_sum <= 0.0:
+        return None, 0.0
+    return w_var_sum / w_games_sum, w_games_sum
+
+
 def compute_role_spread_matrix(counters_df: pd.DataFrame) -> dict[tuple[str, str], float]:
     """Compute pure data-driven 5x5 (my_role, enemy_role) true spread matrix."""
     if counters_df.empty or "role_a" not in counters_df.columns or "role_b" not in counters_df.columns:
         return {(ra, rb): 0.008 for ra in ALL_ROLES for rb in ALL_ROLES}
     raw_cells: dict[tuple[str, str], tuple[float, float]] = {}
-    weighted_sum = 0.0
+    weighted_var_sum = 0.0
     total_w = 0.0
     for ra in ALL_ROLES:
         for rb in ALL_ROLES:
             sub = counters_df[(counters_df["role_a"] == ra) & (counters_df["role_b"] == rb)]
-            sigma = _true_spread_from_frame(sub) if not sub.empty else None
-            if sigma is None:
+            cell_var, n_games = _cell_weighted_var(sub)
+            if cell_var is None:
                 continue
-            n_games = float(sub["games"].sum())
-            raw_cells[(ra, rb)] = (sigma, n_games)
-            weighted_sum += sigma * n_games
+            raw_cells[(ra, rb)] = (cell_var, n_games)
+            weighted_var_sum += cell_var * n_games
             total_w += n_games
-    global_sigma = (weighted_sum / total_w) if total_w > 0.0 else 0.008
+    global_var = max(1e-6, (weighted_var_sum / total_w) if total_w > 0.0 else 0.008**2)
     matrix: dict[tuple[str, str], float] = {}
     for ra in ALL_ROLES:
         for rb in ALL_ROLES:
             cell = raw_cells.get((ra, rb))
             if cell is None:
-                matrix[(ra, rb)] = global_sigma
+                matrix[(ra, rb)] = math.sqrt(global_var)
             else:
-                sigma, n_games = cell
+                cell_var, n_games = cell
                 w = n_games / (n_games + 500.0)
-                matrix[(ra, rb)] = math.sqrt(w * (sigma**2) + (1.0 - w) * (global_sigma**2))
+                matrix[(ra, rb)] = math.sqrt(max(1e-6, w * cell_var + (1.0 - w) * global_var))
     return matrix
 
 
-def _true_spread_from_frame(sub_df: pd.DataFrame) -> float | None:
-    """Unbiased weighted binomial-noise-corrected matchup spread (returns None if too sparse)."""
+def _true_var_from_frame(sub_df: pd.DataFrame) -> float | None:
+    """Unbiased unclipped Bessel-corrected matchup variance (returns None if too sparse)."""
     if len(sub_df) < 2 or float(sub_df["games"].sum()) < MIN_ROLE_GAMES_FOR_SPREAD:
         return None
     n = sub_df["games"].astype(float).to_numpy()
@@ -168,9 +187,34 @@ def _true_spread_from_frame(sub_df: pd.DataFrame) -> float | None:
     w = n / np.maximum(n.sum(), 1.0)
     mean_d = float(np.sum(w * d))
     var_obs = float(np.sum(w * (d - mean_d) ** 2))
-    # Weighted Bessel correction: E[sum w_j (d_j - d_bar)^2] = sum w_j (1 - w_j) * var_j under the null
     var_noise = float(np.sum(w * (1.0 - w) * (p_exp * (1.0 - p_exp)) / np.maximum(n, 1.0)))
-    return float(np.sqrt(max(0.0, var_obs - var_noise)))
+    denom = 1.0 - float(np.sum(w * w))
+    if denom <= 1e-6:
+        return None
+    return float((var_obs - var_noise) / denom)
+
+
+def _champ_role_spreads(
+    grp: pd.DataFrame,
+    my_role: str,
+    matrix: dict[tuple[str, str], float],
+) -> tuple[dict[str, float], list[float]]:
+    role_spreads: dict[str, float] = {}
+    sigmas: list[float] = []
+    for role in ALL_ROLES:
+        prior_var = matrix.get((my_role, role), 0.008) ** 2
+        r_grp = grp[grp["role_b"] == role]
+        n_role = float(r_grp["games"].sum()) if not r_grp.empty else 0.0
+        emp_var = _true_var_from_frame(r_grp) if not r_grp.empty else None
+        if emp_var is not None:
+            w = n_role / (n_role + 400.0)
+            var_r = max(0.15 * prior_var, w * emp_var + (1.0 - w) * prior_var)
+        else:
+            var_r = prior_var
+        sigma = math.sqrt(var_r)
+        role_spreads[role] = round(sigma * 100.0, 2)
+        sigmas.append(sigma)
+    return role_spreads, sigmas
 
 
 def compute_blindability_details(
@@ -178,55 +222,49 @@ def compute_blindability_details(
     counter_threshold: float = 0.03,
     role_spread_matrix: dict[tuple[str, str], float] | None = None,
 ) -> dict[int, dict[str, Any]]:
-    """Compute EB-shrunk 5-role cross-lane counter risk and total true spread per champion."""
+    """Compute EB-shrunk 5-role draft spread & percentile blindability per champion."""
     if counters_all_roles_df.empty:
         return {}
     matrix = role_spread_matrix or compute_role_spread_matrix(counters_all_roles_df)
     out: dict[int, dict[str, Any]] = {}
+    eligible_ids: list[int] = []
+    eligible_totals: list[float] = []
+
     for cid, grp in counters_all_roles_df.groupby("champ_a"):
-        total_games = float(grp["games"].sum())
+        cid_i = int(cid)
         if "role_a" in grp.columns:
             role_totals = grp.groupby("role_a")["games"].sum()
             my_role = str(role_totals.idxmax()).upper() if not role_totals.empty else "MID"
+            role_grp = grp[grp["role_a"].str.upper() == my_role]
         else:
             my_role = "MID"
-        role_spreads: dict[str, float] = {}
-        p_not_countered = 1.0
-        sigmas: list[float] = []
-        has_sufficient = total_games >= MIN_TOTAL_GAMES_FOR_BLIND
+            role_grp = grp
+        total_games = float(role_grp["games"].sum())
+        role_spreads, sigmas = _champ_role_spreads(role_grp, my_role, matrix)
+        sigma_total = math.sqrt(sum(s**2 for s in sigmas))
 
-        for role in ALL_ROLES:
-            prior_sigma = matrix.get((my_role, role), 0.008)
-            r_grp = grp[grp["role_b"] == role]
-            n_role = float(r_grp["games"].sum()) if not r_grp.empty else 0.0
-            emp_sigma = _true_spread_from_frame(r_grp) if not r_grp.empty else None
-            if emp_sigma is not None:
-                w = n_role / (n_role + 400.0)
-                sigma = math.sqrt(w * (emp_sigma**2) + (1.0 - w) * (prior_sigma**2))
-            else:
-                sigma = prior_sigma
-            role_spreads[role] = round(sigma * 100.0, 2)
-            sigmas.append(sigma)
-            if sigma > 0.0005:
-                p_ctr_r = float(norm.cdf(-counter_threshold / sigma))
-                p_not_countered *= 1.0 - p_ctr_r
-
-        if has_sufficient and sigmas:
-            counter_risk = round((1.0 - p_not_countered) * 100.0, 1)
-            blindability: float | None = round(float(np.clip(100.0 - counter_risk, 0.1, 100.0)), 1)
-            true_spread_pct: float | None = round(float(np.sqrt(sum(s**2 for s in sigmas))) * 100.0, 2)
-            counter_risk_pct: float | None = counter_risk
+        if (total_games / 5.0) >= 50.0 and sigmas:
+            eligible_ids.append(cid_i)
+            eligible_totals.append(sigma_total)
+            true_spread_pct: float | None = round(sigma_total * 100.0, 2)
+            counter_risk_pct: float | None = round(float(norm.cdf(-counter_threshold / max(sigma_total, 1e-6))) * 100.0, 1)
         else:
-            blindability = None
             true_spread_pct = None
             counter_risk_pct = None
 
-        out[int(cid)] = {
-            "blindability": blindability,
+        out[cid_i] = {
+            "blindability": None,
             "counter_risk_pct": counter_risk_pct,
             "true_spread_pct": true_spread_pct,
             "role_spreads": role_spreads,
         }
+
+    if eligible_ids:
+        n_el = len(eligible_ids)
+        ranks = rankdata(eligible_totals, method="average")
+        for idx, cid_i in enumerate(eligible_ids):
+            pct = (1.0 - (float(ranks[idx]) - 1.0) / max(1, n_el - 1)) * 100.0 if n_el > 1 else 50.0
+            out[cid_i]["blindability"] = round(float(pct), 1)
     return out
 
 

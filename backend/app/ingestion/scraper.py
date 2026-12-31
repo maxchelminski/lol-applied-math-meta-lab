@@ -199,6 +199,9 @@ def _parse_timeline(
     last_item_idx: dict[tuple[int, int], list[tuple[int, int]]] = defaultdict(list)
     base = {k: match_row[k] for k in ("match_id", "match_date", "region", "avg_tier", "avg_rank_num")}
     role_opp = {(p["team_id"], p["role"]): pid for pid, p in pid_map.items()}
+    prev_tg: dict[int, float] = {100: 0.0, 200: 0.0}
+    prev_tx: dict[int, float] = {100: 0.0, 200: 0.0}
+    prev_by_pid: dict[int, tuple[float, float, int]] = {}
 
     for frame in timeline["info"].get("frames", []):
         minute = int(round(frame.get("timestamp", 0) / 60000.0))
@@ -217,9 +220,10 @@ def _parse_timeline(
                     continue
                 tid = part["team_id"]
                 etid = 200 if tid == 100 else 100
-                gd = tg[tid] - tg[etid]
-                p_gold, p_xp, _ = by_pid.get(pid, (0.0, 0.0, 1))
-                o_gold, o_xp, _ = by_pid.get(role_opp.get((etid, part["role"]), -1), (0.0, 0.0, 1))
+                # Use strictly pre-event frame[t-1] gold/XP to prevent post-purchase outcome leakage
+                gd = prev_tg[tid] - prev_tg[etid]
+                p_gold, p_xp, _ = prev_by_pid.get(pid, (0.0, 0.0, 1))
+                o_gold, o_xp, _ = prev_by_pid.get(role_opp.get((etid, part["role"]), -1), (0.0, 0.0, 1))
                 last_item_idx[(pid, iid)].append((len(items), slot_opt))
                 items.append({
                     **base,
@@ -233,7 +237,7 @@ def _parse_timeline(
                     "enemy_ap_heavy": part["enemy_ap_heavy"],
                     "enemy_healing_heavy": part["enemy_healing_heavy"],
                     "gold_diff": gd,
-                    "xp_diff": tx[tid] - tx[etid],
+                    "xp_diff": prev_tx[tid] - prev_tx[etid],
                     "obj_diff": obj_counts["obj"][tid] - obj_counts["obj"][etid],
                     "turret_diff": obj_counts["turret"][tid] - obj_counts["turret"][etid],
                     "dragon_diff": obj_counts["dragon"][tid] - obj_counts["dragon"][etid],
@@ -273,6 +277,7 @@ def _parse_timeline(
                     "actual_win": 1.0 if part["win"] else 0.0,
                     "causal_power_residual": 0.0,
                 })
+        prev_tg, prev_tx, prev_by_pid = tg, tx, by_pid
     return [row for row in items if row], scaling
 
 

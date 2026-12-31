@@ -18,6 +18,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 from scipy.linalg import eigh
+from scipy.stats import rankdata
 from sklearn.cluster import KMeans
 
 from app.analytics.interactions import ALL_ROLES
@@ -126,9 +127,14 @@ def _compute_embedding(
     n_clusters = min(6, max(2, n // 6))
     labels = KMeans(n_clusters=n_clusters, random_state=5, n_init=10).fit_predict(u_norm)
 
-    _, evecs_a = eigh(adj_knn)
-    c_raw = np.abs(evecs_a[:, -1])
-    centrality = (c_raw / c_raw.max()) * 100.0 if c_raw.max() > 0 else c_raw
+    # Broad full-matrix synergy ranked to 0-100 percentile (avoids k-NN localization & zeroed components)
+    c_raw = np.mean(raw_vals, axis=1)
+    n_nodes = len(c_raw)
+    centrality = (
+        (rankdata(c_raw, method="average") - 1.0) / max(1, n_nodes - 1) * 100.0
+        if n_nodes > 1
+        else np.full(n_nodes, 50.0, dtype=float)
+    )
     return x_axis, y_axis, labels, centrality
 
 

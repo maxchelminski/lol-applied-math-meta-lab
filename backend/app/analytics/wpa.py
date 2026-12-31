@@ -173,7 +173,7 @@ def _aggregate_single_slot(
         return None
 
     relevant["wpa_shrunk"] = (relevant["games"] / (relevant["games"] + eb_prior)) * relevant["wpa_centered"]
-    relevant["wpa_std"] = relevant["wpa_std"].fillna(0.05)
+    relevant["wpa_std"] = relevant["wpa_std"].fillna(0.30)
     relevant["ci95"] = 1.96 * relevant["wpa_std"] / np.sqrt(relevant["games"].clip(lower=1))
     relevant = relevant.sort_values("games", ascending=False).head(max_items_per_slot)
 
@@ -206,7 +206,7 @@ def aggregate_item_slots(
     min_games: int = 20,
     min_pick_share: float = 0.015,
     max_items_per_slot: int = 16,
-    eb_prior: float = 30.0,
+    eb_prior: float = 120.0,
 ) -> list[dict[str, Any]]:
     """Aggregate item events into slot rows with ΔW (WPA) and W (Initial WP)."""
     if item_events_df.empty:
@@ -233,7 +233,7 @@ def aggregate_item_slots_conditioned(
     min_games: int = 15,
     min_pick_share: float = 0.015,
     max_items_per_slot: int = 16,
-    eb_prior: float = 30.0,
+    eb_prior: float = 120.0,
 ) -> tuple[list[dict[str, Any]], int]:
     """Aggregate item slots conditioned ONLY on prior selected slots (sel_slot < s).
 
@@ -259,7 +259,12 @@ def aggregate_item_slots_conditioned(
     rows_out: list[dict[str, Any]] = []
     for slot_idx in sorted(SLOT_LABELS):
         sdf = item_events_df[item_events_df["slot_index"] == slot_idx]
-        prior_sets = [mset for sel_slot, mset in slot_match_sets.items() if sel_slot < slot_idx]
+        # Avoid Boots (slot 1) retroactively filtering Item 1 (slot 2)
+        prior_sets = [
+            mset
+            for sel_slot, mset in slot_match_sets.items()
+            if sel_slot < slot_idx and not (sel_slot == 1 and slot_idx == 2)
+        ]
         if prior_sets:
             allowed = set.intersection(*prior_sets)
             sdf = sdf[sdf["match_id"].isin(allowed)]

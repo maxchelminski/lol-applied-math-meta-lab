@@ -20,7 +20,6 @@ SCALING_FEATURES = [
     "gold_diff",
     "xp_diff",
     "avg_rank_num",
-    "level_diff",
     "turret_diff",
     "dragon_diff",
     "baron_diff",
@@ -109,14 +108,31 @@ def train_and_score_scaling(scaling_df: pd.DataFrame) -> pd.DataFrame:
     return df
 
 
+def _weighted_tertile_mean(points: list[dict[str, Any]], key: str) -> float:
+    vals = np.array([float(p.get(key, 0.0)) for p in points], dtype=float)
+    weights = np.array([max(1.0, float(p.get("games", 1.0))) for p in points], dtype=float)
+    return float(np.sum(vals * weights) / max(1.0, float(np.sum(weights))))
+
+
+def _eb_shrink_toward_mean(games: pd.Series, val_mean: pd.Series, eb_prior: float) -> list[float]:
+    """Shrink bin means toward champion's own weighted mean (prevents fake Inverted-U/U shapes)."""
+    g_f = games.astype(float)
+    v_f = val_mean.astype(float)
+    champ_mean = float((g_f * v_f).sum() / max(1.0, float(g_f.sum())))
+    shrunk = champ_mean + (g_f / (g_f + eb_prior)) * (v_f - champ_mean)
+    return [float(x) for x in (shrunk * 100.0).tolist()]
+
+
 def classify_curve_shape(points: list[dict[str, Any]], key: str = "power_per_min") -> str:
-    """Classify power curve into 5 shapes: Rising, Falling, U-Shaped, Inverted-U, Flat."""
-    if len(points) < 3:
+    """Classify power curve into 5 shapes using games-weighted early/mid/late tertiles."""
+    n = len(points)
+    if n < 3:
         return "Flat"
-    vals = [float(p.get(key, 0.0)) for p in points]
-    early = float(np.mean(vals[:2]))
-    mid = float(np.mean(vals[len(vals) // 3 : (2 * len(vals)) // 3 + 1]))
-    late = float(np.mean(vals[-2:]))
+    t1 = max(1, n // 3)
+    t2 = max(t1 + 1, (2 * n) // 3)
+    early = _weighted_tertile_mean(points[:t1], key)
+    mid = _weighted_tertile_mean(points[t1:t2], key)
+    late = _weighted_tertile_mean(points[t2:], key)
 
     if mid < early - 0.08 and mid < late - 0.08:
         return "U-Shaped"
@@ -156,7 +172,7 @@ def _compute_level_points(scaling_df: pd.DataFrame, eb_prior: float) -> list[dic
     g = g[g["games"] >= 15]
     if g.empty:
         return []
-    vals = ((g["games"] / (g["games"] + eb_prior)) * g["val_mean"] * 100.0).tolist()
+    vals = _eb_shrink_toward_mean(g["games"], g["val_mean"], eb_prior)
     smoothed = _smooth_series(vals)
     out: list[dict[str, Any]] = []
     for i, (_, r) in enumerate(g.iterrows()):
@@ -183,7 +199,7 @@ def compute_scaling_curve(
     if has_level:
         agg_spec["avg_level"] = ("champ_level", "mean")
     g = src.groupby("minute", as_index=False).agg(**agg_spec).sort_values("minute")
-    vals = ((g["games"] / (g["games"] + eb_prior)) * g["val_mean"] * 100.0).tolist()
+    vals = _eb_shrink_toward_mean(g["games"], g["val_mean"], eb_prior)
     smoothed = _smooth_series(vals)
 
     raw_by_min: dict[int, float] = {}
@@ -236,7 +252,7 @@ def _aggregate_level_points_from_agg(lvl_df: pd.DataFrame, eb_prior: float) -> l
     if lg.empty:
         return []
     lg["val_mean"] = lg["wval"] / lg["games"].clip(lower=1)
-    lvals = ((lg["games"].astype(float) / (lg["games"].astype(float) + eb_prior)) * lg["val_mean"] * 100.0).tolist()
+    lvals = _eb_shrink_toward_mean(lg["games"], lg["val_mean"], eb_prior)
     lsmoothed = _smooth_series(lvals)
     out: list[dict[str, Any]] = []
     for i, (_, r) in enumerate(lg.iterrows()):
@@ -258,7 +274,7 @@ def compute_scaling_curve_from_aggs(
         return {"archetype": "Flat", "slope": 0.0, "points": [], "level_points": []}
 
     g = min_df.sort_values("minute")
-    vals = ((g["games"].astype(float) / (g["games"].astype(float) + eb_prior)) * g["val_mean"].astype(float) * 100.0).tolist()
+    vals = _eb_shrink_toward_mean(g["games"], g["val_mean"], eb_prior)
     smoothed = _smooth_series(vals)
 
     raw_by_min: dict[int, float] = {}
@@ -317,7 +333,6 @@ def compute_all_scaling_archetypes(scaling_df: pd.DataFrame, eb_prior: float = 8
             games=("delta_wp_per_min", "count"),
             val_mean=("delta_wp_per_min", "mean"),
         )
-    g["val_shrunk"] = (g["games"] / (g["games"] + eb_prior)) * g["val_mean"] * 100.0
     out: dict[int, dict[str, Any]] = {}
     for cid, grp in g.groupby("champion_id"):
         if x_col == "lvl":
@@ -325,8 +340,12 @@ def compute_all_scaling_archetypes(scaling_df: pd.DataFrame, eb_prior: float = 8
             if not filtered.empty:
                 grp = filtered
         grp_s = grp.sort_values(x_col)
-        smoothed = _smooth_series(grp_s["val_shrunk"].astype(float).tolist())
-        pts = [{x_col: int(x), "power_per_min": v} for x, v in zip(grp_s[x_col], smoothed, strict=False)]
+        shrunk_vals = _eb_shrink_toward_mean(grp_s["games"], grp_s["val_mean"], eb_prior)
+        smoothed = _smooth_series(shrunk_vals)
+        pts = [
+            {x_col: int(x), "power_per_min": v, "games": int(ng)}
+            for x, v, ng in zip(grp_s[x_col], smoothed, grp_s["games"], strict=False)
+        ]
         out[int(cid)] = {
             "archetype": classify_curve_shape(pts, key="power_per_min"),
             "slope": _robust_slope(smoothed),

@@ -18,14 +18,14 @@ export function formatRole(role: string): string {
 }
 
 export function formatBlindPickTier(score: number): { label: string; cls: string } {
-  if (score >= 70) return { label: "Very Safe", cls: "text-emerald-400" };
-  if (score >= 45) return { label: "Balanced", cls: "text-zinc-200" };
+  if (score >= 67) return { label: "Very Safe", cls: "text-emerald-400" };
+  if (score >= 33) return { label: "Balanced", cls: "text-zinc-200" };
   return { label: "Situational", cls: "text-amber-300" };
 }
 
 export function formatTeamFitTier(score: number): { label: string; cls: string } {
-  if (score >= 70) return { label: "Fits Most Comps", cls: "text-indigo-300" };
-  if (score >= 40) return { label: "Average Fit", cls: "text-zinc-200" };
+  if (score >= 67) return { label: "Fits Most Comps", cls: "text-indigo-300" };
+  if (score >= 33) return { label: "Average Fit", cls: "text-zinc-200" };
   return { label: "Niche Comps", cls: "text-zinc-400" };
 }
 
