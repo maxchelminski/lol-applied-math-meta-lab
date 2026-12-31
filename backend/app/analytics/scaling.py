@@ -234,11 +234,16 @@ def _smooth_series(vals: list[float]) -> list[float]:
     return [round(float(np.mean(vals[max(0, i - 1) : min(len(vals), i + 2)])), 3) for i in range(len(vals))]
 
 
-def _robust_slope(vals: list[float]) -> float:
-    if len(vals) < 2:
+def _robust_slope(points: list[dict[str, Any]], key: str = "power_per_min") -> float:
+    """Games-weighted late minus early tertile delta, matching classify_curve_shape."""
+    n = len(points)
+    if n < 3:
         return 0.0
-    k = min(2, len(vals))
-    return round(float(np.mean(vals[-k:]) - np.mean(vals[:k])), 3)
+    t1 = max(1, n // 3)
+    t2 = max(t1 + 1, (2 * n) // 3)
+    early = _weighted_tertile_mean(points[:t1], key)
+    late = _weighted_tertile_mean(points[t2:], key)
+    return round(late - early, 3)
 
 
 def _compute_level_points(scaling_df: pd.DataFrame, eb_prior: float) -> list[dict[str, Any]]:
@@ -311,10 +316,9 @@ def compute_scaling_curve(
 
     level_points = _compute_level_points(src, eb_prior)
     primary_pts = level_points if len(level_points) >= 3 else points
-    primary_vals = [float(p["power_per_min"]) for p in primary_pts]
     return {
         "archetype": classify_curve_shape(primary_pts, key="power_per_min"),
-        "slope": _robust_slope(primary_vals),
+        "slope": _robust_slope(primary_pts, key="power_per_min"),
         "points": points,
         "level_points": level_points,
     }
@@ -387,11 +391,10 @@ def compute_scaling_curve_from_aggs(
 
     level_points = _aggregate_level_points_from_agg(lvl_df, eb_prior)
     primary_pts = level_points if len(level_points) >= 3 else points
-    primary_vals = [float(p["power_per_min"]) for p in primary_pts]
 
     return {
         "archetype": classify_curve_shape(primary_pts, key="power_per_min"),
-        "slope": _robust_slope(primary_vals),
+        "slope": _robust_slope(primary_pts, key="power_per_min"),
         "points": points,
         "level_points": level_points,
     }
@@ -432,7 +435,7 @@ def compute_all_scaling_archetypes(scaling_df: pd.DataFrame, eb_prior: float = 8
         ]
         out[int(cid)] = {
             "archetype": classify_curve_shape(pts, key="power_per_min"),
-            "slope": _robust_slope(smoothed),
+            "slope": _robust_slope(pts, key="power_per_min"),
             "sparkline": smoothed,
         }
     return out

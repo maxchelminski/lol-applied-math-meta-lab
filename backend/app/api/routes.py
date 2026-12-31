@@ -466,7 +466,11 @@ def champion_detail(
             "blindability": bd["blindability"],
             "counter_risk_pct": bd["counter_risk_pct"],
             "true_spread_pct": bd["true_spread_pct"],
-            "role_spreads": bd["role_spreads"],
+            "role_spreads": (
+                bd.get("role_spreads_by_role", {}).get(f.role.upper(), bd["role_spreads"])
+                if f.role and f.role.upper() != "ALL"
+                else bd["role_spreads"]
+            ),
             "centrality": node.get("centrality", 50.0),
             "cluster_name": node.get("cluster_name", "Generalist"),
             "fiedler": node.get("fiedler", 0.0),

@@ -275,3 +275,93 @@ def test_draft_blind_safety_unrevealed_spread() -> None:
         )
     }
     assert all(v == 0.0 for v in full_enemy.values())
+
+
+def test_reml_matrix_flex_isolation_and_scaling_slope() -> None:
+    import pandas as pd
+
+    from app.analytics.interactions import compute_role_spread_matrix
+    from app.analytics.scaling import _robust_slope, classify_curve_shape
+
+    # 1. REML role spread matrix must stay well above the 0.10% floor even under pure noise
+    rng = __import__("numpy").random.default_rng(7)
+    rows = []
+    for ra in ("TOP", "JUNGLE", "MID", "BOT", "SUPPORT"):
+        for rb in ("TOP", "JUNGLE", "MID", "BOT", "SUPPORT"):
+            for ca in range(1, 6):
+                for cb in range(10, 22):
+                    rows.append({
+                        "champ_a": ca,
+                        "role_a": ra,
+                        "champ_b": cb,
+                        "role_b": rb,
+                        "games": 30,
+                        "expected_wr": 0.5,
+                        "raw_delta": float(rng.normal(0.0, 0.08)),
+                    })
+    mat = compute_role_spread_matrix(pd.DataFrame(rows))
+    assert len(mat) == 25
+    assert all(v > 0.002 for v in mat.values())
+
+    # 2. Flex-role candidate must not inherit its primary-role spread when evaluated off-role
+    nodes = [
+        {
+            "champion_id": 10,
+            "name": "FlexChamp",
+            "icon_url": "",
+            "role": "BOT",
+            "roles": ["BOT", "SUPPORT"],
+            "cluster_name": "Group 1",
+            "win_rate": 50.0,
+            "blindability": 50.0,
+            "centrality": 50.0,
+            "fiedler": 0.0,
+            "dim3": 0.0,
+        },
+        {
+            "champion_id": 11,
+            "name": "PureSup",
+            "icon_url": "",
+            "role": "SUPPORT",
+            "roles": ["SUPPORT"],
+            "cluster_name": "Group 1",
+            "win_rate": 50.0,
+            "blindability": 50.0,
+            "centrality": 50.0,
+            "fiedler": 0.0,
+            "dim3": 0.0,
+        },
+    ]
+    blind_details = {
+        10: {
+            "role_spreads": {"TOP": 0.1, "JUNGLE": 0.1, "MID": 0.1, "BOT": 0.1, "SUPPORT": 0.1},
+            "role_spreads_by_role": {
+                "BOT": {"TOP": 0.1, "JUNGLE": 0.1, "MID": 0.1, "BOT": 0.1, "SUPPORT": 0.1},
+                "SUPPORT": {"TOP": 1.2, "JUNGLE": 1.2, "MID": 1.2, "BOT": 1.2, "SUPPORT": 1.2},
+            },
+        },
+        11: {
+            "role_spreads": {"TOP": 0.6, "JUNGLE": 0.6, "MID": 0.6, "BOT": 0.6, "SUPPORT": 0.6},
+            "role_spreads_by_role": {
+                "SUPPORT": {"TOP": 0.6, "JUNGLE": 0.6, "MID": 0.6, "BOT": 0.6, "SUPPORT": 0.6},
+            },
+        },
+    }
+    recs = {
+        r["champion_id"]: r["blind_bonus"]
+        for r in recommend_draft_picks([], [], "SUPPORT", {"nodes": nodes}, pd.DataFrame(), pd.DataFrame(), blind_details=blind_details)
+    }
+    # Evaluated as SUPPORT, PureSup (0.6%) must beat FlexChamp (1.2%), never FlexChamp's BOT spread (0.1%)
+    assert recs[11] > recs[10]
+
+    # 3. _robust_slope must match weighted tertile sign even with a noisy final-point bounce
+    falling_pts = [
+        {"level": 1, "power_per_min": 0.4, "games": 500},
+        {"level": 4, "power_per_min": 0.35, "games": 500},
+        {"level": 8, "power_per_min": 0.0, "games": 500},
+        {"level": 12, "power_per_min": -0.1, "games": 500},
+        {"level": 16, "power_per_min": -0.35, "games": 500},
+        {"level": 18, "power_per_min": 0.55, "games": 20},
+    ]
+    assert classify_curve_shape(falling_pts) == "Falling"
+    assert _robust_slope(falling_pts) < 0.0

@@ -18,10 +18,9 @@ from typing import Any
 import numpy as np
 import pandas as pd
 from scipy.linalg import eigh
-from scipy.stats import rankdata
 from sklearn.cluster import KMeans
 
-from app.analytics.interactions import ALL_ROLES
+from app.analytics.interactions import ALL_ROLES, compute_synergy_team_fit
 from app.ddragon import ddragon
 
 
@@ -96,7 +95,7 @@ def _compute_embedding(
     raw_vals: np.ndarray,
     anchor_idx: int,
     k_neighbors: int,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     n = raw_vals.shape[0]
     adj_knn = _build_positive_knn_adjacency(raw_vals, k_neighbors)
     deg = np.sum(adj_knn, axis=1, dtype=np.float64)
@@ -126,22 +125,7 @@ def _compute_embedding(
     u_norm = np.where(norms > 1e-8, u_mat / np.maximum(norms, 1e-8), 0.0)
     n_clusters = min(6, max(2, n // 6))
     labels = KMeans(n_clusters=n_clusters, random_state=5, n_init=10).fit_predict(u_norm)
-
-    # Synergy consistency: low RMS spread across observed non-zero ally pairs = fits most comps
-    spreads = np.array(
-        [
-            float(np.sqrt(np.mean(row[row != 0.0] ** 2))) if np.any(row != 0.0) else 0.0
-            for row in raw_vals
-        ],
-        dtype=float,
-    )
-    n_nodes = len(spreads)
-    centrality = (
-        (1.0 - (rankdata(spreads, method="average") - 1.0) / max(1, n_nodes - 1)) * 100.0
-        if n_nodes > 1
-        else np.full(n_nodes, 50.0, dtype=float)
-    )
-    return x_axis, y_axis, labels, centrality
+    return x_axis, y_axis, labels
 
 
 def compute_spectral_topology(
@@ -170,7 +154,8 @@ def compute_spectral_topology(
 
     games_map, wr_map, role_map, flex_roles = _participant_maps(participants_df)
     anchor_idx = max(range(len(all_champs)), key=lambda i: games_map.get(int(all_champs[i]), 0))
-    x_axis, y_axis, labels, centrality_norm = _compute_embedding(raw_vals, anchor_idx, k_neighbors)
+    x_axis, y_axis, labels = _compute_embedding(raw_vals, anchor_idx, k_neighbors)
+    team_fit_map = compute_synergy_team_fit(synergy_df)
 
     # Label clusters with plain anchor names (ordered along axis 1)
     cluster_members: dict[int, list[tuple[int, float, int]]] = {}
@@ -200,7 +185,7 @@ def compute_spectral_topology(
             "cluster_name": cluster_name_map[cl],
             "fiedler": round(float(x_axis[idx]), 4),
             "dim3": round(float(y_axis[idx]), 4),
-            "centrality": round(float(centrality_norm[idx]), 1),
+            "centrality": round(team_fit_map.get(cid_i, 50.0), 1),
             "blindability": (blindability_map or {}).get(cid_i),
         })
 
@@ -279,7 +264,15 @@ def _unrevealed_spread_pct(cid: int, cand_role: str, revealed_roles: set[str], c
     """Remaining counter spread (%) across enemy roles not yet revealed, in quadrature."""
     if len(revealed_roles) >= len(ALL_ROLES):
         return 0.0
-    champ_spreads = ctx.blind_details.get(cid, {}).get("role_spreads", {})
+    details = ctx.blind_details.get(cid, {})
+    by_role = details.get("role_spreads_by_role", {})
+    primary_role = str(ctx.node_map.get(cid, {}).get("role", "")).upper()
+    if cand_role in by_role:
+        champ_spreads: dict[str, Any] = by_role[cand_role]
+    elif cand_role == primary_role:
+        champ_spreads = details.get("role_spreads", {})
+    else:
+        champ_spreads = {}
     var_sum = 0.0
     for r in ALL_ROLES:
         if r in revealed_roles:
