@@ -10,38 +10,75 @@ export interface RankSelectorProps {
   className?: string;
 }
 
-const RANK_GRID: { value: string; shortLabel: string; triggerLabel: string }[] = [
-  { value: "ALL", shortLabel: "ALL RANKS", triggerLabel: "All Ranks" },
-  { value: "CHALLENGER", shortLabel: "CHALLENGER", triggerLabel: "Challenger" },
-  { value: "GRANDMASTER", shortLabel: "G.MASTER", triggerLabel: "Grandmaster" },
-  { value: "MASTER", shortLabel: "MASTER", triggerLabel: "Master" },
+interface RankOption {
+  value: string;
+  shortLabel: string;
+  triggerLabel: string;
+}
 
-  { value: "MASTER+", shortLabel: "MASTER+", triggerLabel: "Master+" },
-  { value: "DIAMOND", shortLabel: "DIAMOND", triggerLabel: "Diamond" },
-  { value: "DIAMOND+", shortLabel: "DIAMOND+", triggerLabel: "Diamond+" },
-  { value: "EMERALD", shortLabel: "EMERALD", triggerLabel: "Emerald" },
+const ALL_OPTION: RankOption = {
+  value: "ALL",
+  shortLabel: "ALL RANKS",
+  triggerLabel: "All Ranks",
+};
 
+const ELO_BRACKETS: RankOption[] = [
+  { value: "IRON-SILVER", shortLabel: "IRON – SILVER", triggerLabel: "Iron – Silver" },
+  { value: "GOLD-PLATINUM", shortLabel: "GOLD – PLAT", triggerLabel: "Gold – Plat" },
   { value: "EMERALD+", shortLabel: "EMERALD+", triggerLabel: "Emerald+" },
-  { value: "PLATINUM", shortLabel: "PLATINUM", triggerLabel: "Platinum" },
-  { value: "PLATINUM+", shortLabel: "PLATINUM+", triggerLabel: "Platinum+" },
-  { value: "GOLD", shortLabel: "GOLD", triggerLabel: "Gold" },
-
-  { value: "GOLD+", shortLabel: "GOLD+", triggerLabel: "Gold+" },
-  { value: "SILVER", shortLabel: "SILVER", triggerLabel: "Silver" },
-  { value: "BRONZE", shortLabel: "BRONZE", triggerLabel: "Bronze" },
-  { value: "IRON", shortLabel: "IRON", triggerLabel: "Iron" },
 ];
+
+const CUMULATIVE_TIERS: RankOption[] = [
+  { value: "GOLD+", shortLabel: "GOLD+", triggerLabel: "Gold+" },
+  { value: "PLATINUM+", shortLabel: "PLATINUM+", triggerLabel: "Platinum+" },
+  { value: "DIAMOND+", shortLabel: "DIAMOND+", triggerLabel: "Diamond+" },
+];
+
+const ALL_OPTIONS: RankOption[] = [ALL_OPTION, ...ELO_BRACKETS, ...CUMULATIVE_TIERS];
+
+function RankTile({
+  option,
+  active,
+  onSelect,
+}: {
+  option: RankOption;
+  active: boolean;
+  onSelect: (value: string) => void;
+}) {
+  return (
+    <button
+      type="button"
+      role="option"
+      aria-selected={active}
+      onClick={() => onSelect(option.value)}
+      className={`group flex flex-col items-center justify-center gap-1 rounded-lg px-1.5 py-2 transition-all cursor-pointer ${
+        active
+          ? "bg-emerald-500/15 ring-1 ring-emerald-400/40"
+          : "hover:bg-white/[0.06]"
+      }`}
+    >
+      <RankBadge
+        tier={option.value}
+        size={40}
+        className="transition-transform group-hover:scale-105"
+      />
+      <span
+        className={`text-[9.5px] font-semibold uppercase tracking-wide whitespace-nowrap ${
+          active ? "text-emerald-300" : "text-zinc-300 group-hover:text-white"
+        }`}
+      >
+        {option.shortLabel}
+      </span>
+    </button>
+  );
+}
 
 export function RankSelector({ value, onChange, className = "" }: RankSelectorProps) {
   const [open, setOpen] = useState(false);
   const rootRef = useRef<HTMLDivElement>(null);
 
   const selected =
-    RANK_GRID.find((r) => r.value.toUpperCase() === value.toUpperCase()) ?? {
-      value: "ALL",
-      shortLabel: "ALL RANKS",
-      triggerLabel: "All Ranks",
-    };
+    ALL_OPTIONS.find((r) => r.value.toUpperCase() === value.toUpperCase()) ?? ALL_OPTION;
 
   useEffect(() => {
     if (!open) return;
@@ -60,6 +97,11 @@ export function RankSelector({ value, onChange, className = "" }: RankSelectorPr
       document.removeEventListener("keydown", onKeyDown);
     };
   }, [open]);
+
+  const handleSelect = (nextValue: string) => {
+    onChange(nextValue);
+    setOpen(false);
+  };
 
   return (
     <div ref={rootRef} className={`relative ${className}`}>
@@ -88,42 +130,70 @@ export function RankSelector({ value, onChange, className = "" }: RankSelectorPr
       {open && (
         <div
           role="listbox"
-          className="absolute left-0 top-[calc(100%+8px)] z-50 w-[348px] rounded-xl border border-white/[0.12] bg-[#0d1017] p-2.5 shadow-2xl shadow-black/85"
+          className="absolute left-0 top-[calc(100%+8px)] z-50 w-[324px] rounded-xl border border-white/[0.12] bg-[#0d1017] p-2.5 shadow-2xl shadow-black/85"
         >
-          <div className="grid grid-cols-4 gap-1.5">
-            {RANK_GRID.map((rank) => {
-              const active = rank.value.toUpperCase() === value.toUpperCase();
-              return (
-                <button
-                  key={rank.value}
-                  type="button"
-                  role="option"
-                  aria-selected={active}
-                  onClick={() => {
-                    onChange(rank.value);
-                    setOpen(false);
-                  }}
-                  className={`group flex flex-col items-center justify-center gap-1 rounded-lg px-1 py-2 transition-all cursor-pointer ${
-                    active
-                      ? "bg-emerald-500/15 ring-1 ring-emerald-400/40"
-                      : "hover:bg-white/[0.06]"
-                  }`}
-                >
-                  <RankBadge
-                    tier={rank.value}
-                    size={42}
-                    className="transition-transform group-hover:scale-105"
-                  />
-                  <span
-                    className={`text-[9.5px] font-semibold uppercase tracking-wide whitespace-nowrap ${
-                      active ? "text-emerald-300" : "text-zinc-300 group-hover:text-white"
-                    }`}
-                  >
-                    {rank.shortLabel}
-                  </span>
-                </button>
-              );
-            })}
+          <button
+            type="button"
+            role="option"
+            aria-selected={ALL_OPTION.value === value.toUpperCase()}
+            onClick={() => handleSelect(ALL_OPTION.value)}
+            className={`group flex w-full items-center gap-3 rounded-lg px-2.5 py-2 text-left transition-all cursor-pointer ${
+              ALL_OPTION.value === value.toUpperCase()
+                ? "bg-emerald-500/15 ring-1 ring-emerald-400/40"
+                : "hover:bg-white/[0.06]"
+            }`}
+          >
+            <RankBadge
+              tier={ALL_OPTION.value}
+              size={34}
+              className="transition-transform group-hover:scale-105"
+            />
+            <div className="flex flex-col">
+              <span
+                className={`text-xs font-semibold ${
+                  ALL_OPTION.value === value.toUpperCase()
+                    ? "text-emerald-300"
+                    : "text-zinc-100 group-hover:text-white"
+                }`}
+              >
+                All Ranks
+              </span>
+              <span className="text-[10.5px] text-zinc-400">
+                All tiers · largest sample
+              </span>
+            </div>
+          </button>
+
+          <div className="mt-2.5">
+            <div className="mb-1.5 px-1 text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
+              Elo Brackets
+            </div>
+            <div className="grid grid-cols-3 gap-1.5">
+              {ELO_BRACKETS.map((option) => (
+                <RankTile
+                  key={option.value}
+                  option={option}
+                  active={option.value === value.toUpperCase()}
+                  onSelect={handleSelect}
+                />
+              ))}
+            </div>
+          </div>
+
+          <div className="mt-2.5">
+            <div className="mb-1.5 px-1 text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
+              Cumulative
+            </div>
+            <div className="grid grid-cols-3 gap-1.5">
+              {CUMULATIVE_TIERS.map((option) => (
+                <RankTile
+                  key={option.value}
+                  option={option}
+                  active={option.value === value.toUpperCase()}
+                  onSelect={handleSelect}
+                />
+              ))}
+            </div>
           </div>
         </div>
       )}

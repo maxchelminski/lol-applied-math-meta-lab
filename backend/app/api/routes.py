@@ -188,7 +188,7 @@ def _refresh_metadata_fresh() -> dict[str, Any]:
     result: dict[str, Any] = {
         **bounds,
         "ddragon_version": ddragon.version,
-        "tiers": ["ALL", "GOLD+", "EMERALD+", "DIAMOND+", "MASTER+", *TIER_ORDER],
+        "tiers": ["ALL", "IRON-SILVER", "GOLD-PLATINUM", "GOLD+", "PLATINUM+", "EMERALD+", "DIAMOND+"],
         "roles": ["ALL", "TOP", "JUNGLE", "MID", "BOT", "SUPPORT"],
         "contexts": [
             {"id": "all", "label": "All"},

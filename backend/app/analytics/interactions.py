@@ -147,6 +147,9 @@ _TAU2_GRID = np.geomspace(1e-6, 0.01, 49)
 _LOG_TAU2_GRID = np.log(_TAU2_GRID)
 _LAMBDA_GRID = np.geomspace(0.05, 8.0, 49)
 _LOG_LAMBDA_GRID = np.log(_LAMBDA_GRID)
+_MATRIX_GLOBAL_PRIOR_SD = 0.70
+_MATRIX_CELL_PRIOR_SD = 0.65
+_LAMBDA_PRIOR_LOG_SD = 0.50
 
 
 def _reml_loglik_grid(d: np.ndarray, v: np.ndarray, tau2_grid: np.ndarray | None = None) -> np.ndarray:
@@ -245,10 +248,10 @@ def compute_role_spread_matrix(pairs_df: pd.DataFrame) -> dict[tuple[str, str], 
             if ll_cell is not None:
                 raw_lls[(ra, rb)] = ll_cell
     sym_lls, global_ll = _symmetrize_cell_lls(raw_lls)
-    global_var = _map_param_from_ll(global_ll, _LOG_TAU2_GRID, math.log(0.008**2), 1.5)
+    global_var = _map_param_from_ll(global_ll, _LOG_TAU2_GRID, math.log(0.008**2), _MATRIX_GLOBAL_PRIOR_SD)
     log_global = math.log(max(global_var, 1e-6))
     return {
-        (ra, rb): math.sqrt(_map_param_from_ll(sym_lls[(ra, rb)], _LOG_TAU2_GRID, log_global, 1.2))
+        (ra, rb): math.sqrt(_map_param_from_ll(sym_lls[(ra, rb)], _LOG_TAU2_GRID, log_global, _MATRIX_CELL_PRIOR_SD))
         if (ra, rb) in sym_lls
         else math.sqrt(global_var)
         for ra in ALL_ROLES
@@ -268,7 +271,7 @@ def _pooled_role_spreads(
     matrix: dict[tuple[str, str], float],
     *,
     target_roles: list[str] | None = None,
-    prior_log_sd: float = 0.90,
+    prior_log_sd: float = _LAMBDA_PRIOR_LOG_SD,
 ) -> tuple[float, dict[str, float], list[float]]:
     """Estimate one pooled variance ratio lambda_c across roles, then refine per-role display."""
     roles = target_roles or ALL_ROLES
@@ -325,7 +328,7 @@ def compute_synergy_team_fit(
             out[cid_i] = 50.0
             continue
         ally_roles = [r for r in ALL_ROLES if r != my_role]
-        lam, _, _ = _pooled_role_spreads(role_grp, my_role, syn_matrix, target_roles=ally_roles, prior_log_sd=0.90)
+        lam, _, _ = _pooled_role_spreads(role_grp, my_role, syn_matrix, target_roles=ally_roles, prior_log_sd=_LAMBDA_PRIOR_LOG_SD)
         out[cid_i] = _score_from_lambda(lam)
     return out
 

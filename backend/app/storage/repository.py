@@ -28,6 +28,8 @@ TIER_ORDER = [
 ]
 
 TIER_GROUPS: dict[str, list[str]] = {
+    "IRON-SILVER": TIER_ORDER[0:3],
+    "GOLD-PLATINUM": TIER_ORDER[3:5],
     "GOLD+": TIER_ORDER[3:],
     "PLATINUM+": TIER_ORDER[4:],
     "EMERALD+": TIER_ORDER[5:],

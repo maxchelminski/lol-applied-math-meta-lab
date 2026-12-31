@@ -503,3 +503,11 @@ def test_regularized_pairs_noise_var_dof_adjustment() -> None:
     assert "noise_var" in out.columns
     naive = 0.25 / 50.0
     assert all(float(v) < naive * 0.75 for v in out["noise_var"])
+
+
+def test_expand_tiers_bracket_groups() -> None:
+    from app.storage.repository import expand_tiers
+
+    assert expand_tiers("IRON-SILVER") == ["IRON", "BRONZE", "SILVER"]
+    assert expand_tiers("GOLD-PLATINUM") == ["GOLD", "PLATINUM"]
+    assert expand_tiers("EMERALD+") == ["EMERALD", "DIAMOND", "MASTER", "GRANDMASTER", "CHALLENGER"]
