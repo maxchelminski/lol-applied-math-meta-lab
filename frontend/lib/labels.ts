@@ -24,9 +24,9 @@ export function formatBlindPickTier(score: number): { label: string; cls: string
 }
 
 export function formatTeamFitTier(score: number): { label: string; cls: string } {
-  if (score >= 67) return { label: "Fits Most Comps", cls: "text-indigo-300" };
-  if (score >= 33) return { label: "Average Fit", cls: "text-zinc-200" };
-  return { label: "Niche Comps", cls: "text-zinc-400" };
+  if (score >= 67) return { label: "Fits Any Comp", cls: "text-indigo-300" };
+  if (score >= 33) return { label: "Balanced", cls: "text-zinc-200" };
+  return { label: "Synergy-Driven", cls: "text-zinc-400" };
 }
 
 export const ROLE_LIST = ["TOP", "JUNGLE", "MID", "BOT", "SUPPORT"] as const;

@@ -377,7 +377,7 @@ function buildHeroKpis(c: ChampionDetailResponse["champion"]): HeroKpi[] {
       value: c.blindability === null ? "—" : `${c.blindability.toFixed(0)}/100`,
       sub: blindTier ? blindTier.label : "Low sample",
       cls: blindTier ? blindTier.cls : "text-zinc-500",
-      title: "Chance an enemy team has no hard counter (≥3% WR drop) to this champ (0–100). Higher = safer to pick early.",
+      title: "How resilient this champion is against enemy counterpicks relative to their role (0–100). Higher = safer to pick early.",
     },
     {
       label: "Matchup Swing",
@@ -391,7 +391,7 @@ function buildHeroKpis(c: ChampionDetailResponse["champion"]): HeroKpi[] {
       value: `${c.centrality.toFixed(0)}/100`,
       sub: fitTier.label,
       cls: fitTier.cls,
-      title: "How flexibly this champ works across different team comps (0–100). Higher = fits more allies.",
+      title: "How steady this champion's win rate stays across different teammates (0–100). Higher = fits any comp; lower = synergy-driven (swings more with specific allies).",
     },
     {
       label: "Mastery Gain",

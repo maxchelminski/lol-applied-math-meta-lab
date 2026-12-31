@@ -227,7 +227,7 @@ export default function MetaPage() {
                 {renderSortHeader(
                   "Blind Pick",
                   "blindability",
-                  "Chance an enemy team has no hard counter (≥3% WR drop) to this champ (0–100). Higher = safer to pick early."
+                  "How resilient this champion is against enemy counterpicks relative to their role (0–100). Higher = safer to pick early."
                 )}
                 <th
                   title="How much this champion's win rate swings across matchups (lower = more consistent)"
@@ -249,7 +249,7 @@ export default function MetaPage() {
                 {renderSortHeader(
                   "Team Fit",
                   "centrality",
-                  "How flexibly this champ works across different team comps (0–100). Higher = fits more allies."
+                  "How steady this champion's win rate stays across different teammates (0–100). Higher = fits any comp; lower = synergy-driven (swings more with specific allies)."
                 )}
                 {renderSortHeader("Mastery Gain", "mastery_delta")}
                 {renderSortHeader("Games", "games")}
