@@ -6,10 +6,14 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 from typing import Annotated, Any, cast
 
+import numpy as np
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel
 
 from app.analytics.interactions import (
+    _base_champ_stats,
+    _from_odds,
+    _odds,
     compute_blindability_details,
     compute_regularized_pairs,
     compute_role_spread_matrix,
@@ -25,6 +29,7 @@ from app.cache import (
     champion_detail_cache,
     champion_items_cache,
     get_inflight_lock,
+    matchup_detail_cache,
     meta_cache,
     metadata_cache,
     pair_bundle_cache,
@@ -112,7 +117,8 @@ def _get_pair_bundle(
             mastery_summary = f_mastery.result()
         synergy_df = compute_regularized_pairs(pair_all, parts_summary, "synergy", min_games=5)
         counters_all = compute_regularized_pairs(pair_all, parts_summary, "counter", min_games=5, same_role_only=False)
-        role_spread_matrix = compute_role_spread_matrix(counters_all)
+        cached_mat = counters_all.attrs.get("role_spread_matrix")
+        role_spread_matrix = cached_mat if isinstance(cached_mat, dict) else compute_role_spread_matrix(counters_all)
         blind_details = compute_blindability_details(counters_all, role_spread_matrix=role_spread_matrix)
         blind_map = {k: v["blindability"] for k, v in blind_details.items()}
         topo = compute_spectral_topology(synergy_df, counters_all, parts_summary, blind_map)
@@ -154,15 +160,31 @@ def _parse_selected_items(selected: str | None) -> dict[int, int]:
     return parsed
 
 
-def _get_champion_items(repo: Any, champion_id: int, f: QueryFilters, context: str) -> Any:
+def _normalize_context(context: str | None) -> str:
     ctx = (context or "all").lower()
-    key = (champion_id, *_cache_key(f.start_date, f.end_date, f.tier, f.region, f.role), ctx)
+    return ctx if ctx in ("all", "ahead", "behind") else "all"
+
+
+def _get_champion_items(repo: Any, champion_id: int, f: QueryFilters, context: str) -> Any:
+    ctx = _normalize_context(context)
+    base_key = (champion_id, *_cache_key(f.start_date, f.end_date, f.tier, f.region, f.role))
+    key = (*base_key, ctx)
     cached = champion_items_cache.get(key)
     if cached is not None:
         return cached
-    items_champ = repo.fetch_item_events(f, champion_id=champion_id, context=ctx)
-    champion_items_cache.set(key, items_champ)
-    return items_champ
+    if ctx in ("ahead", "behind"):
+        all_cached = champion_items_cache.get((*base_key, "all"))
+        if all_cached is not None and "game_state_context" in all_cached.columns:
+            filtered = all_cached[all_cached["game_state_context"] == ctx]
+            champion_items_cache.set(key, filtered)
+            return filtered
+    with get_inflight_lock(("items", key)):
+        cached = champion_items_cache.get(key)
+        if cached is not None:
+            return cached
+        items_champ = repo.fetch_item_events(f, champion_id=champion_id, context=ctx)
+        champion_items_cache.set(key, items_champ)
+        return items_champ
 
 
 def _build_role_distribution(parts_summary: Any, champion_id: int) -> list[dict[str, Any]]:
@@ -271,7 +293,7 @@ def meta_overview(
 
 
 def _resolve_blind_for_role(blind_details: dict[int, dict[str, Any]], cid: int, role_filter: str) -> dict[str, Any]:
-    empty: dict[str, Any] = {"blindability": None, "counter_risk_pct": None, "true_spread_pct": None}
+    empty: dict[str, Any] = {"blindability": None, "counter_risk_pct": None, "true_spread_pct": None, "role_spreads": {}}
     entry = blind_details.get(cid)
     if not entry:
         return empty
@@ -413,12 +435,26 @@ def champion_detail(
     context: str = Query("all"),
     min_games: int = Query(15, ge=1, le=500),
 ) -> dict[str, Any]:
-    ctx = (context or "all").lower()
+    ctx = _normalize_context(context)
     dkey = (champion_id, *_cache_key(f.start_date, f.end_date, f.tier, f.region, f.role), ctx, min_games)
     cached_detail = champion_detail_cache.get(dkey)
     if cached_detail is not None:
         return cast(dict[str, Any], cached_detail)
 
+    with get_inflight_lock(("champ", dkey)):
+        cached_detail = champion_detail_cache.get(dkey)
+        if cached_detail is not None:
+            return cast(dict[str, Any], cached_detail)
+        return _compute_champion_detail(champion_id, f, ctx, min_games, dkey)
+
+
+def _compute_champion_detail(
+    champion_id: int,
+    f: QueryFilters,
+    ctx: str,
+    min_games: int,
+    dkey: tuple[Any, ...],
+) -> dict[str, Any]:
     repo = get_repository()
     with ThreadPoolExecutor(max_workers=6) as pool:
         f_bundle = pool.submit(_get_pair_bundle, repo, f.start_date, f.end_date, f.tier, f.region)
@@ -439,15 +475,10 @@ def champion_detail(
         raise HTTPException(status_code=404, detail="No data found for champion with current filters")
 
     role_distribution = _build_role_distribution(parts_summary, champion_id)
+    role_filter = (f.role or "ALL").upper()
     synergy_df = bundle["synergy_df"]
     counters_all = bundle["counters_all"]
-    blind_details = bundle["blind_details"]
-    bd_base = blind_details.get(champion_id, {"blindability": None, "counter_risk_pct": None, "true_spread_pct": None, "role_spreads": {}})
-    bd = (
-        bd_base.get("by_role", {}).get(f.role.upper(), bd_base)
-        if f.role and f.role.upper() != "ALL"
-        else bd_base
-    )
+    bd = _resolve_blind_for_role(bundle["blind_details"], champion_id, role_filter)
 
     topo = bundle["topo"]
     node: dict[str, Any] = next((n for n in topo.get("nodes", []) if n["champion_id"] == champion_id), {})
@@ -463,10 +494,15 @@ def champion_detail(
     meta = ddragon.get_champion(champion_id)
     n_games = int(len(parts_champ))
     wr = round(float(parts_champ["win"].astype(float).mean()) * 100.0, 2)
-    total_all_picks = float(parts_summary["games"].sum())
-    pick_rate = round(n_games / max(1.0, total_all_picks / 10.0) * 100.0, 2)
+    denom_df = (
+        parts_summary
+        if role_filter == "ALL"
+        else parts_summary[parts_summary["role"].str.upper() == role_filter]
+    )
+    divisor = 10.0 if role_filter == "ALL" else 2.0
+    pick_rate = round(n_games / max(1.0, float(denom_df["games"].sum()) / divisor) * 100.0, 2)
     primary_role = str(parts_champ["role"].mode().iloc[0]) if not parts_champ.empty else "MID"
-    effective_role = f.role.upper() if f.role and f.role.upper() != "ALL" else primary_role.upper()
+    effective_role = role_filter if role_filter != "ALL" else primary_role.upper()
     offlane_counters = format_offlane_counters_by_role(counters_all, champion_id, effective_role)
 
     result: dict[str, Any] = {
@@ -484,7 +520,7 @@ def champion_detail(
             "blindability": bd["blindability"],
             "counter_risk_pct": bd["counter_risk_pct"],
             "true_spread_pct": bd["true_spread_pct"],
-            "role_spreads": bd["role_spreads"],
+            "role_spreads": bd.get("role_spreads", {}),
             "centrality": node.get("centrality", 50.0),
             "cluster_name": node.get("cluster_name", "Generalist"),
             "fiedler": node.get("fiedler", 0.0),
@@ -506,6 +542,72 @@ def champion_detail(
     return result
 
 
+def _summarize_matchup_pair(  # noqa: PLR0913 - direct summary lookup across pair and role filters
+    bundle: dict[str, Any],
+    champ_a: int,
+    champ_b: int,
+    ra: str,
+    rb: str,
+) -> dict[str, Any]:
+    counters_all = bundle["counters_all"]
+    mask = (counters_all["champ_a"] == champ_a) & (counters_all["champ_b"] == champ_b)
+    if ra != "ALL" and "role_a" in counters_all.columns:
+        mask &= counters_all["role_a"].str.upper() == ra
+    if rb != "ALL" and "role_b" in counters_all.columns:
+        mask &= counters_all["role_b"].str.upper() == rb
+    row = counters_all[mask]
+    if not row.empty:
+        games_s = row["games"].astype(float)
+        total_games = int(games_s.sum())
+        total_wins = int(row["wins"].sum())
+        raw_wr = total_wins / max(1, total_games)
+        exp_wr = float((row["expected_wr"].astype(float) * games_s).sum() / max(1.0, float(games_s.sum())))
+        shrunk_delta = float((row["shrunk_delta"].astype(float) * games_s).sum() / max(1.0, float(games_s.sum())))
+        return {
+            "games": total_games,
+            "win_rate": round(raw_wr * 100.0, 2),
+            "expected_wr": round(exp_wr * 100.0, 2),
+            "raw_delta": round((raw_wr - exp_wr) * 100.0, 2),
+            "shrunk_delta": round(shrunk_delta * 100.0, 2),
+        }
+
+    pair_all = bundle["pair_all"]
+    if pair_all.empty:
+        return {"games": 0, "win_rate": 50.0, "expected_wr": 50.0, "raw_delta": 0.0, "shrunk_delta": 0.0}
+    sub = pair_all[
+        (pair_all["relation"] == "counter")
+        & (pair_all["champ_a"] == champ_a)
+        & (pair_all["champ_b"] == champ_b)
+    ]
+    if ra != "ALL" and "role_a" in sub.columns:
+        sub = sub[sub["role_a"].str.upper() == ra]
+    if rb != "ALL" and "role_b" in sub.columns:
+        sub = sub[sub["role_b"].str.upper() == rb]
+    if sub.empty:
+        return {"games": 0, "win_rate": 50.0, "expected_wr": 50.0, "raw_delta": 0.0, "shrunk_delta": 0.0}
+    role_wr, champ_wr, _, _, global_wr = _base_champ_stats(bundle["parts_summary"])
+    role_matrix = bundle["role_spread_matrix"]
+    p_a = np.array([role_wr.get((int(c), str(r).upper()), champ_wr.get(int(c), global_wr)) for c, r in zip(sub["champ_a"], sub["role_a"], strict=False)], dtype=float)
+    p_b = np.array([role_wr.get((int(c), str(r).upper()), champ_wr.get(int(c), global_wr)) for c, r in zip(sub["champ_b"], sub["role_b"], strict=False)], dtype=float)
+    exp_arr = _from_odds(_odds(p_a) / _odds(p_b))
+    games_f = sub["games"].astype(float).to_numpy()
+    wins_f = sub["wins"].astype(float).to_numpy()
+    raw_delta_arr = (wins_f / np.maximum(games_f, 1.0)) - exp_arr
+    eff_prior = np.array([float(np.clip(0.25 / max(role_matrix.get((str(r1).upper(), str(r2).upper()), 0.008), 0.002) ** 2, 100.0, 5000.0)) for r1, r2 in zip(sub["role_a"], sub["role_b"], strict=False)], dtype=float)
+    shrunk_arr = (games_f / (games_f + eff_prior)) * raw_delta_arr
+    total_games = int(games_f.sum())
+    raw_wr = float(wins_f.sum()) / max(1, total_games)
+    exp_wr = float((exp_arr * games_f).sum() / max(1.0, float(games_f.sum())))
+    shrunk_delta = float((shrunk_arr * games_f).sum() / max(1.0, float(games_f.sum())))
+    return {
+        "games": total_games,
+        "win_rate": round(raw_wr * 100.0, 2),
+        "expected_wr": round(exp_wr * 100.0, 2),
+        "raw_delta": round((raw_wr - exp_wr) * 100.0, 2),
+        "shrunk_delta": round(shrunk_delta * 100.0, 2),
+    }
+
+
 @router.get("/matchups/{champ_a}/{champ_b}")
 def matchup_detail(  # noqa: PLR0913 - FastAPI query parameters
     champ_a: int,
@@ -518,83 +620,62 @@ def matchup_detail(  # noqa: PLR0913 - FastAPI query parameters
     role_a: str | None = Query(None),
     role_b: str | None = Query(None),
 ) -> dict[str, Any]:
-    repo = get_repository()
     ra = (role_a or "ALL").upper()
     rb = (role_b or "ALL").upper()
-    f = _filters(start_date, end_date, tier, region, "ALL")
-    fa = _filters(start_date, end_date, tier, region, ra)
-    fb = _filters(start_date, end_date, tier, region, rb)
+    mkey = (champ_a, champ_b, *_cache_key(start_date, end_date, tier, region, "ALL"), ra, rb)
+    cached_matchup = matchup_detail_cache.get(mkey)
+    if cached_matchup is not None:
+        return cast(dict[str, Any], cached_matchup)
+    with get_inflight_lock(("matchup", mkey)):
+        cached_matchup = matchup_detail_cache.get(mkey)
+        if cached_matchup is not None:
+            return cast(dict[str, Any], cached_matchup)
+        repo = get_repository()
+        f = _filters(start_date, end_date, tier, region, "ALL")
+        fa = _filters(start_date, end_date, tier, region, ra)
+        fb = _filters(start_date, end_date, tier, region, rb)
 
-    with ThreadPoolExecutor(max_workers=7) as pool:
-        f_bundle = pool.submit(_get_pair_bundle, repo, start_date, end_date, tier, region)
-        f_sca_m = pool.submit(repo.fetch_scaling_minute_agg, fa, champ_a)
-        f_sca_l = pool.submit(repo.fetch_scaling_level_agg, fa, champ_a)
-        f_scb_m = pool.submit(repo.fetch_scaling_minute_agg, fb, champ_b)
-        f_scb_l = pool.submit(repo.fetch_scaling_level_agg, fb, champ_b)
-        f_items = pool.submit(repo.fetch_matchup_item_events, f, champ_a, champ_b, role_a=ra, role_b=rb)
-        f_tier = pool.submit(repo.fetch_matchup_tier_breakdown, f, champ_a, champ_b, role_a=ra, role_b=rb)
-        bundle = f_bundle.result()
-        sca_m, sca_l = f_sca_m.result(), f_sca_l.result()
-        scb_m, scb_l = f_scb_m.result(), f_scb_l.result()
-        matchup_items = f_items.result()
-        tier_df = f_tier.result()
+        with ThreadPoolExecutor(max_workers=5) as pool:
+            f_bundle = pool.submit(_get_pair_bundle, repo, start_date, end_date, tier, region)
+            f_sca_m = pool.submit(repo.fetch_scaling_minute_agg, fa, champ_a)
+            f_scb_m = pool.submit(repo.fetch_scaling_minute_agg, fb, champ_b)
+            f_items = pool.submit(repo.fetch_matchup_item_events, f, champ_a, champ_b, role_a=ra, role_b=rb)
+            f_tier = pool.submit(repo.fetch_matchup_tier_breakdown, f, champ_a, champ_b, role_a=ra, role_b=rb)
+            bundle = f_bundle.result()
+            sca_m = f_sca_m.result()
+            scb_m = f_scb_m.result()
+            matchup_items = f_items.result()
+            tier_df = f_tier.result()
 
-    parts_all = bundle["parts_summary"]
-    pair_all = bundle["pair_all"]
-    pair_counter = pair_all[pair_all["relation"] == "counter"] if not pair_all.empty else pair_all
-    counters_df = compute_regularized_pairs(pair_counter, parts_all, "counter", min_games=1, same_role_only=False)
-    mask = (counters_df["champ_a"] == champ_a) & (counters_df["champ_b"] == champ_b)
-    if ra != "ALL" and "role_a" in counters_df.columns:
-        mask &= counters_df["role_a"].str.upper() == ra
-    if rb != "ALL" and "role_b" in counters_df.columns:
-        mask &= counters_df["role_b"].str.upper() == rb
-    row = counters_df[mask]
+        summary = _summarize_matchup_pair(bundle, champ_a, champ_b, ra, rb)
+        scaling_a = compute_scaling_curve_from_aggs(sca_m)
+        scaling_b = compute_scaling_curve_from_aggs(scb_m)
+        item_slots = aggregate_item_slots(matchup_items, min_games=3, min_pick_share=0.05)
 
-    if not row.empty:
-        games_s = row["games"].astype(float)
-        total_games = int(games_s.sum())
-        total_wins = int(row["wins"].sum())
-        raw_wr = total_wins / max(1, total_games)
-        exp_wr = float((row["expected_wr"].astype(float) * games_s).sum() / max(1.0, float(games_s.sum())))
-        raw_delta = raw_wr - exp_wr
-        shrunk_delta = float((row["shrunk_delta"].astype(float) * games_s).sum() / max(1.0, float(games_s.sum())))
-        summary = {
-            "games": total_games,
-            "win_rate": round(raw_wr * 100.0, 2),
-            "expected_wr": round(exp_wr * 100.0, 2),
-            "raw_delta": round(raw_delta * 100.0, 2),
-            "shrunk_delta": round(shrunk_delta * 100.0, 2),
+        tier_rows: list[dict[str, Any]] = []
+        if not tier_df.empty:
+            tier_map = {str(r["avg_tier"]): r for _, r in tier_df.iterrows()}
+            for t in TIER_ORDER:
+                if t in tier_map:
+                    tr = tier_map[t]
+                    n = int(tr["games"])
+                    tier_rows.append({
+                        "tier": t,
+                        "games": n,
+                        "win_rate": round(float(tr["wins"]) / max(1, n) * 100.0, 2),
+                    })
+
+        result = {
+            "champ_a": ddragon.get_champion(champ_a),
+            "champ_b": ddragon.get_champion(champ_b),
+            "summary": summary,
+            "scaling_a": scaling_a,
+            "scaling_b": scaling_b,
+            "item_slots": item_slots,
+            "tier_breakdown": tier_rows,
         }
-    else:
-        summary = {"games": 0, "win_rate": 50.0, "expected_wr": 50.0, "raw_delta": 0.0, "shrunk_delta": 0.0}
-
-    scaling_a = compute_scaling_curve_from_aggs(sca_m, sca_l)
-    scaling_b = compute_scaling_curve_from_aggs(scb_m, scb_l)
-
-    item_slots = aggregate_item_slots(matchup_items, min_games=3, min_pick_share=0.05)
-
-    tier_rows: list[dict[str, Any]] = []
-    if not tier_df.empty:
-        tier_map = {str(r["avg_tier"]): r for _, r in tier_df.iterrows()}
-        for t in TIER_ORDER:
-            if t in tier_map:
-                tr = tier_map[t]
-                n = int(tr["games"])
-                tier_rows.append({
-                    "tier": t,
-                    "games": n,
-                    "win_rate": round(float(tr["wins"]) / max(1, n) * 100.0, 2),
-                })
-
-    return {
-        "champ_a": ddragon.get_champion(champ_a),
-        "champ_b": ddragon.get_champion(champ_b),
-        "summary": summary,
-        "scaling_a": scaling_a,
-        "scaling_b": scaling_b,
-        "item_slots": item_slots,
-        "tier_breakdown": tier_rows,
-    }
+        matchup_detail_cache.set(mkey, result)
+        return result
 
 
 @router.get("/spectral")

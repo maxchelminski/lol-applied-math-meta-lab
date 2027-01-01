@@ -12,10 +12,11 @@ from fastapi.middleware.cors import CORSMiddleware
 from starlette.middleware.gzip import GZipMiddleware
 
 from app.api.auth import router as auth_router
-from app.api.routes import filters_metadata, meta_overview
+from app.api.routes import _get_pair_bundle, filters_metadata, meta_overview
 from app.api.routes import router as analytics_router
 from app.config import get_settings
 from app.ddragon import ddragon
+from app.storage.repository import get_repository
 
 logger = logging.getLogger(__name__)
 
@@ -24,6 +25,7 @@ def _warm_caches() -> None:
     try:
         filters_metadata()
         meta_overview(start_date=None, end_date=None, tier="ALL", region="ALL", role="ALL")
+        _get_pair_bundle(get_repository(), None, None, "ALL", "ALL")
         logger.info("Startup cache warmup complete")
     except (RuntimeError, ValueError, OSError) as exc:
         logger.warning("Startup cache warmup skipped: %s", exc)

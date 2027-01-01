@@ -326,7 +326,7 @@ function SpectralScatterTooltip({
         </div>
         <div>
           <div className="text-[9.5px] uppercase font-sans text-zinc-500">Blind</div>
-          <div className="text-emerald-300 font-semibold">{n.blindability}</div>
+          <div className="text-emerald-300 font-semibold">{n.blindability !== null ? n.blindability.toFixed(0) : "—"}</div>
         </div>
         <div>
           <div className="text-[9.5px] uppercase font-sans text-zinc-500">Games</div>
@@ -517,6 +517,7 @@ export default function SpectralPage() {
     tier: filters.tier,
     region: filters.region,
   });
+  const [retryTick, setRetryTick] = useState(0);
   const [specReq, setSpecReq] = useState<{ key: string; state: AsyncState<SpectralResponse> }>({
     key: "",
     state: { status: "loading" },
@@ -542,9 +543,10 @@ export default function SpectralPage() {
     return () => {
       active = false;
     };
-  }, [q]);
+  }, [q, retryTick]);
 
   const loading = specReq.key !== q || specReq.state.status === "loading";
+  const specError = specReq.key === q && specReq.state.status === "error" ? specReq.state.error : null;
   const data = specReq.state.status === "ready" ? specReq.state.data : null;
 
   const recKey = useMemo(() => {
@@ -554,7 +556,6 @@ export default function SpectralPage() {
   }, [q, pickingSide, targetRole, allies, enemies]);
 
   useEffect(() => {
-    if (!data) return;
     let active = true;
     const activeAllies = pickingSide === "ally" ? allies : enemies;
     const activeEnemies = pickingSide === "ally" ? enemies : allies;
@@ -587,7 +588,6 @@ export default function SpectralPage() {
     pickingSide,
     targetRole,
     recKey,
-    data,
     filters.startDate,
     filters.endDate,
     filters.tier,
@@ -595,7 +595,7 @@ export default function SpectralPage() {
   ]);
 
   const recs = recsReq.items;
-  const recsLoading = Boolean(data) && recsReq.key !== recKey;
+  const recsLoading = recsReq.key !== recKey;
 
   const pickerChampions = useMemo<DraftCandidateOption[]>(
     () =>
@@ -614,10 +614,8 @@ export default function SpectralPage() {
     return map;
   }, [data]);
 
-  const lockInPick = (pick: DraftPick, list: DraftPick[], setter: (v: DraftPick[]) => void) => {
-    if (!list.some((p) => p.champion_id === pick.champion_id) && list.length < 5) {
-      setter([...list, pick]);
-    }
+  const lockInPick = (pick: DraftPick, setter: React.Dispatch<React.SetStateAction<DraftPick[]>>) => {
+    setter((prev) => (prev.some((p) => p.champion_id === pick.champion_id) || prev.length >= 5 ? prev : [...prev, pick]));
   };
 
   const excludedIds = [
@@ -662,9 +660,25 @@ export default function SpectralPage() {
         </div>
 
         {loading || !data ? (
-          <div className="py-24 text-center text-zinc-500 text-sm">
-            Computing eigendecomposition…
-          </div>
+          specError !== null && !loading ? (
+            <div className="surface-card py-20 px-6 text-center space-y-3">
+              <div className="text-sm text-rose-300">Failed to load draft &amp; synergy data: {specError}</div>
+              <button
+                type="button"
+                onClick={() => {
+                  setSpecReq({ key: "", state: { status: "loading" } });
+                  setRetryTick((t) => t + 1);
+                }}
+                className="rounded-lg bg-white/[0.06] px-3.5 py-1.5 text-xs font-medium text-zinc-200 ring-1 ring-white/[0.1] hover:bg-white/[0.1] transition-colors cursor-pointer"
+              >
+                Retry
+              </button>
+            </div>
+          ) : (
+            <div className="py-24 text-center text-zinc-500 text-sm">
+              Computing eigendecomposition…
+            </div>
+          )
         ) : tab === "draft" ? (
           <section className="surface-card p-6 space-y-6">
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-5 border-b border-white/[0.07]">
@@ -714,8 +728,8 @@ export default function SpectralPage() {
                 champions={pickerChampions}
                 nodeById={nodeById}
                 excludeIds={excludedIds}
-                onLockIn={(pick) => lockInPick(pick, allies, setAllies)}
-                onRemove={(cid) => setAllies(allies.filter((p) => p.champion_id !== cid))}
+                onLockIn={(pick) => lockInPick(pick, setAllies)}
+                onRemove={(cid) => setAllies((prev) => prev.filter((p) => p.champion_id !== cid))}
                 onClear={() => setAllies([])}
               />
               <DraftSideBuilder
@@ -724,8 +738,8 @@ export default function SpectralPage() {
                 champions={pickerChampions}
                 nodeById={nodeById}
                 excludeIds={excludedIds}
-                onLockIn={(pick) => lockInPick(pick, enemies, setEnemies)}
-                onRemove={(cid) => setEnemies(enemies.filter((p) => p.champion_id !== cid))}
+                onLockIn={(pick) => lockInPick(pick, setEnemies)}
+                onRemove={(cid) => setEnemies((prev) => prev.filter((p) => p.champion_id !== cid))}
                 onClear={() => setEnemies([])}
               />
             </div>
@@ -752,8 +766,8 @@ export default function SpectralPage() {
                     disabled={(pickingSide === "ally" ? allies : enemies).length >= 5}
                     onLockIn={(pick) =>
                       pickingSide === "ally"
-                        ? lockInPick(pick, allies, setAllies)
-                        : lockInPick(pick, enemies, setEnemies)
+                        ? lockInPick(pick, setAllies)
+                        : lockInPick(pick, setEnemies)
                     }
                   />
                 ))}
@@ -797,11 +811,8 @@ export default function SpectralPage() {
                     />
                     <Scatter
                       data={data.nodes}
-                      shape={(props: unknown) => (
-                        <ChampionIconDot
-                          {...(props as Omit<ChampionIconDotProps, "chartKey">)}
-                          chartKey="fiedler"
-                        />
+                      shape={(props: { cx?: number; cy?: number; payload?: SpectralResponse["nodes"][number] }) => (
+                        <ChampionIconDot cx={props.cx} cy={props.cy} payload={props.payload} chartKey="fiedler" />
                       )}
                     />
                   </ScatterChart>
@@ -848,11 +859,8 @@ export default function SpectralPage() {
                     />
                     <Scatter
                       data={data.nodes}
-                      shape={(props: unknown) => (
-                        <ChampionIconDot
-                          {...(props as Omit<ChampionIconDotProps, "chartKey">)}
-                          chartKey="flex"
-                        />
+                      shape={(props: { cx?: number; cy?: number; payload?: SpectralResponse["nodes"][number] }) => (
+                        <ChampionIconDot cx={props.cx} cy={props.cy} payload={props.payload} chartKey="flex" />
                       )}
                     />
                   </ScatterChart>

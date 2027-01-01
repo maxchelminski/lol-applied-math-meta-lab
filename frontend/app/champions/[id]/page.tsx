@@ -500,6 +500,7 @@ function ChampionHero({
 }
 
 function useChampionData(champId: number, q: string) {
+  const [retryTick, setRetryTick] = useState(0);
   const [req, setReq] = useState<{ key: string; state: AsyncState<ChampionDetailResponse> }>({
     key: "",
     state: { status: "loading" },
@@ -512,15 +513,20 @@ function useChampionData(champId: number, q: string) {
         if (active) setReq({ key: q, state: { status: "ready", data } });
       })
       .catch((err: unknown) => {
-        if (active) setReq({ key: q, state: { status: "error", error: err instanceof Error ? err.message : "Failed" } });
+        if (active) setReq({ key: q, state: { status: "error", error: err instanceof Error ? err.message : "Failed to load champion" } });
       });
     return () => {
       active = false;
     };
-  }, [champId, q]);
+  }, [champId, q, retryTick]);
   return {
     data: req.state.status === "ready" ? req.state.data : null,
+    error: req.key === q && req.state.status === "error" ? req.state.error : null,
     loading: Boolean(champId) && (req.key !== q || req.state.status === "loading"),
+    retry: () => {
+      setReq({ key: "", state: { status: "loading" } });
+      setRetryTick((t) => t + 1);
+    },
   };
 }
 
@@ -537,7 +543,7 @@ function useScopedItems(champId: number, q: string, enabled: boolean) {
         if (active) setReq({ key: q, state: { status: "ready", data } });
       })
       .catch((err: unknown) => {
-        if (active) setReq({ key: q, state: { status: "error", error: err instanceof Error ? err.message : "Failed" } });
+        if (active) setReq({ key: q, state: { status: "error", error: err instanceof Error ? err.message : "Failed to load filtered items" } });
       });
     return () => {
       active = false;
@@ -545,6 +551,7 @@ function useScopedItems(champId: number, q: string, enabled: boolean) {
   }, [champId, q, enabled]);
   return {
     override: enabled && req.state.status === "ready" ? req.state.data : null,
+    error: enabled && req.key === q && req.state.status === "error" ? req.state.error : null,
     loading: enabled && (req.key !== q || req.state.status === "loading"),
   };
 }
@@ -555,6 +562,37 @@ function resolveConditionedMatches(
 ): number | null {
   if (!selectedParam || !override) return null;
   return override.conditioned_matches ?? override.total_matches ?? null;
+}
+
+function ChampionStatusView({ error, onRetry }: { error: string | null; onRetry: () => void }) {
+  if (error === null) {
+    return (
+      <div className="py-24 text-center text-zinc-500 text-sm">
+        Loading champion analytics…
+      </div>
+    );
+  }
+  return (
+    <div className="surface-card py-20 px-6 text-center space-y-3">
+      <div className="text-sm text-rose-300">Failed to load champion analytics: {error}</div>
+      <button
+        type="button"
+        onClick={onRetry}
+        className="rounded-lg bg-white/[0.06] px-3.5 py-1.5 text-xs font-medium text-zinc-200 ring-1 ring-white/[0.1] hover:bg-white/[0.1] transition-colors cursor-pointer"
+      >
+        Retry
+      </button>
+    </div>
+  );
+}
+
+function ItemsErrorNotice({ error }: { error: string | null }) {
+  if (error === null) return null;
+  return (
+    <div className="rounded-lg border border-rose-500/25 bg-rose-500/10 px-4 py-2 text-xs text-rose-200">
+      Could not update filtered items ({error}). Showing unfiltered build data.
+    </div>
+  );
 }
 
 export default function ChampionDetailPage() {
@@ -586,8 +624,8 @@ export default function ChampionDetailPage() {
   const itemsOverrideActive = context !== "all" || Boolean(selectedParam);
   const itemsQuery = buildQuery({ ...filterParams, context, selected: selectedParam || undefined });
 
-  const { data, loading } = useChampionData(champId, baseQuery);
-  const { override, loading: itemsLoading } = useScopedItems(champId, itemsQuery, itemsOverrideActive);
+  const { data, error, loading, retry } = useChampionData(champId, baseQuery);
+  const { override, error: itemsError, loading: itemsLoading } = useScopedItems(champId, itemsQuery, itemsOverrideActive);
   const itemSlots = override?.item_slots ?? data?.item_slots ?? [];
   const conditionedMatches = resolveConditionedMatches(selectedParam, override);
 
@@ -617,9 +655,7 @@ export default function ChampionDetailPage() {
         </div>
 
         {data === null ? (
-          <div className="py-24 text-center text-zinc-500 text-sm">
-            Loading champion analytics…
-          </div>
+          <ChampionStatusView error={error} onRetry={retry} />
         ) : (
           <div className={`space-y-6 transition-opacity ${loading ? "opacity-70" : "opacity-100"}`}>
             <ChampionHero
@@ -630,6 +666,8 @@ export default function ChampionDetailPage() {
                 setSelectionState({ champId, items: {} });
               }}
             />
+
+            <ItemsErrorNotice error={itemsError} />
 
             {/* Item WPA Table */}
             <ItemWPATable

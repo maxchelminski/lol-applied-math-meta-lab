@@ -140,6 +140,7 @@ def compute_regularized_pairs(
     )
     _ = prior_weight  # retained for signature compatibility; replaced by empirical role-pair EB prior
     df["shrunk_delta"] = (games_f / (games_f + eff_prior)) * raw_delta
+    df.attrs["role_spread_matrix"] = role_matrix
     return df
 
 

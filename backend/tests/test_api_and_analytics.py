@@ -121,10 +121,14 @@ def test_champion_detail_and_contextual_wpa(client: TestClient) -> None:
         for shard in row["items"]:
             assert shard["status"] in valid_statuses
 
-    # Contextual WPA filter
-    r_tank = client.get("/api/v1/champions/266?context=vs_tank")
-    assert r_tank.status_code == 200
-    assert r_tank.json()["context"] == "vs_tank"
+    # Contextual WPA filter (valid context + normalization of removed/invalid context)
+    r_ahead = client.get("/api/v1/champions/266?context=ahead")
+    assert r_ahead.status_code == 200
+    assert r_ahead.json()["context"] == "ahead"
+
+    r_unknown = client.get("/api/v1/champions/266?context=vs_tank")
+    assert r_unknown.status_code == 200
+    assert r_unknown.json()["context"] == "all"
 
 
 def test_conditional_item_wpa_endpoint(client: TestClient) -> None:
@@ -511,3 +515,64 @@ def test_expand_tiers_bracket_groups() -> None:
     assert expand_tiers("IRON-SILVER") == ["IRON", "BRONZE", "SILVER"]
     assert expand_tiers("GOLD-PLATINUM") == ["GOLD", "PLATINUM"]
     assert expand_tiers("EMERALD+") == ["EMERALD", "DIAMOND", "MASTER", "GRANDMASTER", "CHALLENGER"]
+
+
+def test_token_bucket_shared_backoff() -> None:
+    import asyncio
+    import time
+
+    from app.ingestion.riot_client import TokenBucket
+
+    async def _run() -> float:
+        bucket = TokenBucket(rate_per_sec=100.0, capacity=10.0)
+        await bucket.backoff(0.12)
+        t0 = time.monotonic()
+        await bucket.acquire()
+        return time.monotonic() - t0
+
+    elapsed = asyncio.run(_run())
+    assert elapsed >= 0.09
+
+
+def test_wpa_oof_slot_centering() -> None:
+    import numpy as np
+    import pandas as pd
+
+    from app.analytics.wpa import fit_wpa_oof_models, score_item_wpa_oof
+
+    rng = np.random.default_rng(11)
+    n = 160
+    df = pd.DataFrame({
+        "match_id": [f"M{i}" for i in range(n)],
+        "timestamp_min": rng.uniform(5.0, 30.0, size=n),
+        "gold_diff": rng.normal(0.0, 1500.0, size=n),
+        "xp_diff": rng.normal(0.0, 1000.0, size=n),
+        "obj_diff": rng.integers(-2, 3, size=n),
+        "avg_rank_num": np.full(n, 5.0),
+        "turret_diff": rng.integers(-2, 3, size=n),
+        "dragon_diff": rng.integers(-1, 2, size=n),
+        "baron_diff": np.zeros(n),
+        "grub_diff": np.zeros(n),
+        "player_gold_diff": rng.normal(0.0, 500.0, size=n),
+        "player_xp_diff": rng.normal(0.0, 400.0, size=n),
+        "slot_index": np.where(np.arange(n) % 2 == 0, 2, 3),
+        "win": rng.integers(0, 2, size=n),
+    })
+    models, slot_means = fit_wpa_oof_models(df, n_folds=4)
+    assert len(models) == 4
+    assert 2 in slot_means and 3 in slot_means
+    scored = score_item_wpa_oof(df.copy(), models, slot_means=slot_means)
+    assert abs(float(scored.loc[scored["slot_index"] == 2, "wpa"].mean())) < 1e-3
+    assert abs(float(scored.loc[scored["slot_index"] == 3, "wpa"].mean())) < 1e-3
+
+
+def test_replace_partition_validation() -> None:
+    import pandas as pd
+
+    from app.storage.repository import BigQueryRepository
+
+    repo = BigQueryRepository.__new__(BigQueryRepository)
+    with pytest.raises(ValueError, match="Unsupported partition table"):
+        repo.replace_partition("participants", "2026-12-31", pd.DataFrame())
+    with pytest.raises(ValueError, match="Invalid partition date format"):
+        repo.replace_partition("item_events_scored", "2026/12/31", pd.DataFrame())

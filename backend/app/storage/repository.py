@@ -50,7 +50,13 @@ _CHAMP_PARTICIPANT_COLS = (
     "primary_rune_1, primary_rune_2, primary_rune_3, secondary_rune_1, secondary_rune_2, "
     "stat_offense, stat_flex, stat_defense, mastery_points, champ_games_played"
 )
-_CHAMP_ITEM_COLS = "match_id, champion_id, role, slot_index, item_id, win, wp_before, wpa"
+_CHAMP_ITEM_COLS = "match_id, champion_id, role, slot_index, item_id, win, wp_before, wpa, game_state_context"
+_CHAMP_ITEM_JOIN_COLS = (
+    "ie.match_id, ie.champion_id, ie.role, ie.slot_index, ie.item_id, "
+    "ie.win, ie.wp_before, ie.wpa, ie.game_state_context"
+)
+_PARTITION_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_ALLOWED_PARTITION_TABLES = ("item_events_scored", "scaling_minute_scored")
 _CHAMP_SCALING_COLS = "champion_id, minute, delta_wp_per_min, champ_level"
 
 _DUCKDB_MIGRATIONS = [
@@ -137,6 +143,19 @@ class AnalyticsRepository(ABC):
             return where, params
         return f"{where} AND {col} = {self._placeholder('champ_id')}", [*params, self._param("champ_id", "INT64", champion_id)]
 
+    def _date_filter_sql(self, filters: QueryFilters, alias: str, prefix: str) -> tuple[str, list[Any]]:
+        sql = ""
+        params: list[Any] = []
+        if filters.start_date:
+            pname = f"{prefix}_start_date"
+            sql += f" AND {alias}.match_date >= {self._placeholder(pname)}"
+            params.append(self._param(pname, "DATE", filters.start_date))
+        if filters.end_date:
+            pname = f"{prefix}_end_date"
+            sql += f" AND {alias}.match_date <= {self._placeholder(pname)}"
+            params.append(self._param(pname, "DATE", filters.end_date))
+        return sql, params
+
     def get_date_bounds(self) -> DateBounds:
         t_matches = self._table("matches")
         with ThreadPoolExecutor(max_workers=3) as pool:
@@ -217,11 +236,13 @@ class AnalyticsRepository(ABC):
 
     def fetch_match_duration_agg(self, filters: QueryFilters, champion_id: int) -> pd.DataFrame:
         where, params = self._add_champ_filter(*self._where_clause(filters, alias="p"), "p.champion_id", champion_id)
+        m_date_sql, m_date_params = self._date_filter_sql(filters, "m", "m")
+        params.extend(m_date_params)
         sql = (
             f"SELECT CAST(ROUND(m.duration_sec / 300.0) * 5 AS {self._int_type}) AS minute_bucket, "  # noqa: S608 - parameterized where clause + static types
             f"COUNT(*) AS games, SUM({self._win_expr}) AS wins "
             f"FROM {self._table('participants')} p "
-            f"JOIN {self._table('matches')} m ON m.match_id = p.match_id "
+            f"JOIN {self._table('matches')} m ON m.match_id = p.match_id{m_date_sql} "
             f"WHERE {where} "
             "GROUP BY minute_bucket"
         )
@@ -290,10 +311,12 @@ class AnalyticsRepository(ABC):
 
     def fetch_match_durations(self, filters: QueryFilters, champion_id: int | None = None) -> pd.DataFrame:
         where, params = self._add_champ_filter(*self._where_clause(filters, alias="p"), "p.champion_id", champion_id)
+        m_date_sql, m_date_params = self._date_filter_sql(filters, "m", "m")
+        params.extend(m_date_params)
         sql = (
             f"SELECT p.champion_id, p.role, m.duration_sec / 60.0 AS duration_min, {self._win_expr} AS win "  # noqa: S608 - parameterized where clause + static win expr
             f"FROM {self._table('participants')} p "
-            f"JOIN {self._table('matches')} m ON m.match_id = p.match_id "
+            f"JOIN {self._table('matches')} m ON m.match_id = p.match_id{m_date_sql} "
             f"WHERE {where}"
         )
         return self._run_query(sql, params)
@@ -308,6 +331,10 @@ class AnalyticsRepository(ABC):
         role_b: str | None = None,
     ) -> pd.DataFrame:
         where, params = self._where_clause(filters, alias="ie", include_role=False)
+        pa_date_sql, pa_date_params = self._date_filter_sql(filters, "pa", "pa")
+        pb_date_sql, pb_date_params = self._date_filter_sql(filters, "pb", "pb")
+        params.extend(pa_date_params)
+        params.extend(pb_date_params)
         params.extend([self._param("champ_b", "INT64", champ_b), self._param("champ_a", "INT64", champ_a)])
         extra = ""
         if role_a and role_a.upper() != "ALL":
@@ -317,9 +344,9 @@ class AnalyticsRepository(ABC):
             extra += f" AND pb.role = {self._placeholder('role_b')}"
             params.append(self._param("role_b", "STRING", role_b.upper()))
         sql = (
-            f"SELECT ie.* FROM {self._table('item_events_scored')} ie "  # noqa: S608 - parameterized where clause
-            f"JOIN {self._table('participants')} pa ON pa.match_id = ie.match_id AND pa.champion_id = ie.champion_id "
-            f"JOIN {self._table('participants')} pb ON pb.match_id = ie.match_id AND pb.team_id != pa.team_id "
+            f"SELECT {_CHAMP_ITEM_JOIN_COLS} FROM {self._table('item_events_scored')} ie "  # noqa: S608 - parameterized where clause + static column list
+            f"JOIN {self._table('participants')} pa ON pa.match_id = ie.match_id AND pa.champion_id = ie.champion_id{pa_date_sql} "
+            f"JOIN {self._table('participants')} pb ON pb.match_id = ie.match_id AND pb.team_id != pa.team_id{pb_date_sql} "
             f"AND pb.champion_id = {self._placeholder('champ_b')} "
             f"WHERE {where} AND ie.champion_id = {self._placeholder('champ_a')}{extra}"
         )
@@ -490,6 +517,12 @@ class BigQueryRepository(AnalyticsRepository):
         return self._run_query(sql, [self._param("lim", "INT64", limit)])
 
     def replace_partition(self, table_name: str, match_date: str, df: pd.DataFrame) -> None:
+        if table_name not in _ALLOWED_PARTITION_TABLES:
+            msg = f"Unsupported partition table: {table_name}"
+            raise ValueError(msg)
+        if not _PARTITION_DATE_RE.fullmatch(match_date):
+            msg = f"Invalid partition date format: {match_date}"
+            raise ValueError(msg)
         part = match_date.replace("-", "")
         dest = f"{self.project_id}.{self.dataset}.{table_name}${part}"
         job_config = self.bigquery.LoadJobConfig(write_disposition=self.bigquery.WriteDisposition.WRITE_TRUNCATE)

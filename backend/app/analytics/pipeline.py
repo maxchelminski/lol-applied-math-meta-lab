@@ -24,7 +24,7 @@ def _run_bigquery_partitioned(repo: BigQueryRepository) -> None:
     """Fit 5-fold hash-OOF GBDT models on bounded sample, score 1 match_date partition at a time."""
     logger.info("Sampling item_events_scored for 5-fold OOF WPA fit (limit=400k)...")
     item_sample = repo.fetch_training_sample("item_events_scored", limit=400_000)
-    wpa_models = fit_wpa_oof_models(item_sample, n_folds=5)
+    wpa_models, wpa_slot_means = fit_wpa_oof_models(item_sample, n_folds=5)
     del item_sample
     gc.collect()
     if wpa_models:
@@ -32,7 +32,7 @@ def _run_bigquery_partitioned(repo: BigQueryRepository) -> None:
             day_df = repo.fetch_item_events(QueryFilters(start_date=d, end_date=d))
             if day_df.empty:
                 continue
-            scored = score_item_wpa_oof(day_df, wpa_models)
+            scored = score_item_wpa_oof(day_df, wpa_models, slot_means=wpa_slot_means)
             repo.replace_partition("item_events_scored", d, scored)
             logger.info("OOF scored item_events_scored %s (%d rows, wpa_std=%.4f)", d, len(scored), scored["wpa"].std())
             del day_df, scored

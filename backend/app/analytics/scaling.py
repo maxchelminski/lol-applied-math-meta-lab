@@ -353,7 +353,7 @@ def _aggregate_level_points_from_agg(lvl_df: pd.DataFrame, eb_prior: float) -> l
 
 def compute_scaling_curve_from_aggs(
     min_df: pd.DataFrame,
-    lvl_df: pd.DataFrame,
+    lvl_df: pd.DataFrame | None = None,
     dur_df: pd.DataFrame | None = None,
     eb_prior: float = 80.0,
 ) -> dict[str, Any]:
@@ -389,7 +389,7 @@ def compute_scaling_curve_from_aggs(
             pt["avg_level"] = round(float(r["avg_level"]), 1)
         points.append(pt)
 
-    level_points = _aggregate_level_points_from_agg(lvl_df, eb_prior)
+    level_points = _aggregate_level_points_from_agg(lvl_df, eb_prior) if lvl_df is not None else []
     primary_pts = level_points if len(level_points) >= 3 else points
 
     return {

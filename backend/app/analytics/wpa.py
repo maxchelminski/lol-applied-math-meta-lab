@@ -87,17 +87,22 @@ def _match_fold(match_ids: pd.Series, n_folds: int = 5) -> np.ndarray:
     return np.array([zlib.crc32(str(m).encode("utf-8")) % n_folds for m in match_ids], dtype=int)
 
 
-def fit_wpa_oof_models(sample_df: pd.DataFrame, n_folds: int = 5) -> list[HistGradientBoostingClassifier]:
-    """Fit n_folds WP models on a bounded sample (strictly out-of-fold by match_id hash)."""
+def fit_wpa_oof_models(
+    sample_df: pd.DataFrame,
+    n_folds: int = 5,
+) -> tuple[list[HistGradientBoostingClassifier], dict[int, float]]:
+    """Fit n_folds WP models on a bounded sample and return per-slot OOF mean residuals."""
     if sample_df.empty:
-        return []
+        return [], {}
     df = sample_df.reset_index(drop=True)
     y = df["win"].astype(int).to_numpy()
     if len(np.unique(y)) < 2 or len(df) < 50:
-        return []
+        return [], {}
     folds = _match_fold(df["match_id"], n_folds)
+    X_all = _build_feature_matrix(df)
     rng = np.random.default_rng(42)
     models: list[HistGradientBoostingClassifier] = []
+    wp_oof = np.full(len(df), 0.5, dtype=float)
     for k in range(n_folds):
         tr_idx = np.where(folds != k)[0]
         if len(tr_idx) == 0 or len(np.unique(y[tr_idx])) < 2:
@@ -112,12 +117,22 @@ def fit_wpa_oof_models(sample_df: pd.DataFrame, n_folds: int = 5) -> list[HistGr
             l2_regularization=3.0,
             random_state=42 + k,
         )
-        model.fit(_build_feature_matrix(df.iloc[sampled]), y[sampled])
+        model.fit(X_all.iloc[sampled], y[sampled])
+        val_mask = folds == k
+        if np.any(val_mask):
+            wp_oof[val_mask] = np.clip(model.predict_proba(X_all.iloc[val_mask])[:, 1], 0.02, 0.98)
         models.append(model)
-    return models
+    raw_oof = y.astype(float) - wp_oof
+    slot_series = pd.Series(raw_oof, index=df.index).groupby(df["slot_index"].astype(int)).mean()
+    slot_means = {int(slot): float(val) for slot, val in slot_series.items()}
+    return models, slot_means
 
 
-def score_item_wpa_oof(df: pd.DataFrame, models: list[HistGradientBoostingClassifier]) -> pd.DataFrame:
+def score_item_wpa_oof(
+    df: pd.DataFrame,
+    models: list[HistGradientBoostingClassifier],
+    slot_means: dict[int, float] | None = None,
+) -> pd.DataFrame:
     """Score one partition strictly out-of-fold using hash(match_id) % len(models)."""
     if df.empty or not models:
         return df
@@ -130,6 +145,9 @@ def score_item_wpa_oof(df: pd.DataFrame, models: list[HistGradientBoostingClassi
         if np.any(mask):
             wp_before[mask] = np.clip(model.predict_proba(X.iloc[mask])[:, 1], 0.02, 0.98)
     raw_wpa = y.astype(float) - wp_before
+    if slot_means:
+        offsets = df["slot_index"].astype(int).map(lambda s: slot_means.get(s, 0.0)).to_numpy(dtype=float)
+        raw_wpa = raw_wpa - offsets
     df["wp_before"] = np.round(wp_before, 4)
     df["wpa"] = np.round(raw_wpa, 4)
     df["wp_after"] = np.round(np.clip(wp_before + raw_wpa, 0.01, 0.99), 4)

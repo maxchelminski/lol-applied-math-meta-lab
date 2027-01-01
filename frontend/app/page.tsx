@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { ArrowUpDown, Loader2, Search } from "lucide-react";
 import { FilterBar } from "@/components/FilterBar";
@@ -63,6 +63,66 @@ function ThresholdInput({
 
 type MetaPayload = { champions: ChampionMetaRow[]; total_matches_sampled: number };
 
+function MetaEmptyOrErrorRow({
+  loading,
+  loadError,
+  hasRows,
+  onRetry,
+  onReset,
+}: {
+  loading: boolean;
+  loadError: string | null;
+  hasRows: boolean;
+  onRetry: () => void;
+  onReset: () => void;
+}) {
+  if (!hasRows && loading) {
+    return (
+      <tr>
+        <td colSpan={10} className="py-20 text-center text-zinc-500 text-sm">
+          Computing regularized meta metrics…
+        </td>
+      </tr>
+    );
+  }
+  if (loadError !== null && !hasRows) {
+    return (
+      <tr>
+        <td colSpan={10} className="py-20 text-center text-sm">
+          <div className="flex flex-col items-center gap-3">
+            <span className="text-rose-300">Failed to load meta data: {loadError}</span>
+            <button
+              type="button"
+              onClick={onRetry}
+              className="rounded-lg bg-white/[0.06] px-3 py-1.5 text-xs font-medium text-zinc-200 ring-1 ring-white/[0.1] hover:bg-white/[0.1] transition-colors cursor-pointer"
+            >
+              Retry
+            </button>
+          </div>
+        </td>
+      </tr>
+    );
+  }
+  return (
+    <tr>
+      <td colSpan={10} className="py-20 text-center text-zinc-500 text-sm">
+        <div className="flex flex-col items-center gap-3">
+          <span>No champions match your filters.</span>
+          {hasRows && (
+            <button
+              type="button"
+              onClick={onReset}
+              className="rounded-lg bg-white/[0.06] px-3 py-1.5 text-xs font-medium text-zinc-200 ring-1 ring-white/[0.1] hover:bg-white/[0.1] transition-colors cursor-pointer"
+            >
+              Reset thresholds
+            </button>
+          )}
+        </div>
+      </td>
+    </tr>
+  );
+}
+
 export default function MetaPage() {
   const { filters } = useFilters();
   const q = buildQuery({
@@ -76,6 +136,8 @@ export default function MetaPage() {
     key: "",
     state: { status: "loading" },
   });
+  const [retryTick, setRetryTick] = useState(0);
+  const prefetchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [search, setSearch] = useState("");
   const [minLanePct, setMinLanePct] = useState("2");
   const [minGames, setMinGames] = useState("100");
@@ -84,10 +146,30 @@ export default function MetaPage() {
   const [sortDir, setSortDir] = useState<"asc" | "desc">("desc");
 
   useEffect(() => {
+    return () => {
+      if (prefetchTimerRef.current !== null) clearTimeout(prefetchTimerRef.current);
+    };
+  }, []);
+
+  const schedulePrefetch = (cid: number) => {
+    if (prefetchTimerRef.current !== null) clearTimeout(prefetchTimerRef.current);
+    prefetchTimerRef.current = setTimeout(() => {
+      void apiFetch(`/api/v1/champions/${cid}${q}`).catch(() => {});
+    }, 180);
+  };
+
+  const cancelPrefetch = () => {
+    if (prefetchTimerRef.current !== null) {
+      clearTimeout(prefetchTimerRef.current);
+      prefetchTimerRef.current = null;
+    }
+  };
+
+  useEffect(() => {
     let active = true;
     const path = `/api/v1/meta${q}`;
     const snap = readSessionCache<MetaPayload>(path);
-    if (snap) {
+    if (snap && retryTick === 0) {
       void Promise.resolve().then(() => {
         if (active) setReq({ key: q, state: { status: "ready", data: snap } });
       });
@@ -97,14 +179,17 @@ export default function MetaPage() {
         if (active) setReq({ key: q, state: { status: "ready", data } });
       })
       .catch((err: unknown) => {
-        if (active && !snap) setReq({ key: q, state: { status: "error", error: err instanceof Error ? err.message : "Failed to load" } });
+        if (active && (!snap || retryTick > 0)) {
+          setReq({ key: q, state: { status: "error", error: err instanceof Error ? err.message : "Failed to load" } });
+        }
       });
     return () => {
       active = false;
     };
-  }, [q]);
+  }, [q, retryTick]);
 
   const loading = req.key !== q || req.state.status === "loading";
+  const loadError = req.key === q && req.state.status === "error" ? req.state.error : null;
   const rows = useMemo(() => (req.state.status === "ready" ? req.state.data.champions : []), [req.state]);
   const totalMatches = req.state.status === "ready" ? req.state.data.total_matches_sampled : 0;
 
@@ -256,29 +341,14 @@ export default function MetaPage() {
               </tr>
             </thead>
             <tbody className={`divide-y divide-white/[0.04] transition-opacity ${loading && rows.length > 0 ? "opacity-60" : "opacity-100"}`}>
-              {rows.length === 0 && loading ? (
-                <tr>
-                  <td colSpan={10} className="py-20 text-center text-zinc-500 text-sm">
-                    Computing regularized meta metrics…
-                  </td>
-                </tr>
-              ) : filtered.length === 0 ? (
-                <tr>
-                  <td colSpan={10} className="py-20 text-center text-zinc-500 text-sm">
-                    <div className="flex flex-col items-center gap-3">
-                      <span>No champions match your filters.</span>
-                      {rows.length > 0 && (
-                        <button
-                          type="button"
-                          onClick={resetThresholds}
-                          className="rounded-lg bg-white/[0.06] px-3 py-1.5 text-xs font-medium text-zinc-200 ring-1 ring-white/[0.1] hover:bg-white/[0.1] transition-colors cursor-pointer"
-                        >
-                          Reset thresholds
-                        </button>
-                      )}
-                    </div>
-                  </td>
-                </tr>
+              {filtered.length === 0 ? (
+                <MetaEmptyOrErrorRow
+                  loading={loading}
+                  loadError={loadError}
+                  hasRows={rows.length > 0}
+                  onRetry={() => setRetryTick((t) => t + 1)}
+                  onReset={resetThresholds}
+                />
               ) : (
                 filtered.map((c) => (
                   <tr
@@ -288,9 +358,8 @@ export default function MetaPage() {
                     <td className="px-4 py-3">
                       <Link
                         href={`/champions/${c.champion_id}`}
-                        onMouseEnter={() => {
-                          void apiFetch(`/api/v1/champions/${c.champion_id}${q}`).catch(() => {});
-                        }}
+                        onMouseEnter={() => schedulePrefetch(c.champion_id)}
+                        onMouseLeave={cancelPrefetch}
                         className="flex items-center gap-3 min-w-[165px]"
                       >
                         {c.icon_url ? (

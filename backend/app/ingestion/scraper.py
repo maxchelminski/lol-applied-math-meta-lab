@@ -8,6 +8,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import datetime as dt
+import importlib
 import logging
 import random
 from collections import defaultdict, deque
@@ -483,6 +484,56 @@ async def _enrich_match_mastery(
     return hits, newly_fetched
 
 
+async def _fetch_and_parse_match(  # noqa: PLR0913 - bounded per-match worker
+    client: RiotAPIClient,
+    region: str,
+    mid: str,
+    tier: str,
+    seed_puuids: set[str],
+    sem: asyncio.Semaphore,
+) -> tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], int, list[str], str] | None:
+    async with sem:
+        match, timeline = await asyncio.gather(
+            client.get_match(region, mid),
+            client.get_timeline(region, mid),
+        )
+        if not match or match.get("info", {}).get("gameDuration", 0) < 900:
+            return None
+        m, p, it, sc, pr = parse_match_and_timeline(match, timeline, region, tier)
+        hits, newly_fetched = await _enrich_match_mastery(client, region, p, seed_puuids, max_fetches=2)
+        return m, p, it, sc, pr, hits, newly_fetched, mid
+
+
+def _enqueue_bfs_candidates(
+    bfs_queue: deque[tuple[str, str]],
+    priority_puuids: list[tuple[str, str]],
+    other_puuids: list[tuple[str, str]],
+    max_len: int = 5_000,
+) -> None:
+    random.shuffle(other_puuids)
+    for item in priority_puuids[: max(0, max_len - len(bfs_queue))]:
+        bfs_queue.appendleft(item)
+    space = max(0, max_len - len(bfs_queue))
+    bfs_queue.extend(other_puuids[:space])
+
+
+def _collect_puuids_for_bfs(
+    participants: list[dict[str, Any]],
+    newly_fetched: list[str],
+    tier: str,
+    seen_puuids: set[str],
+    priority_puuids: list[tuple[str, str]],
+    other_puuids: list[tuple[str, str]],
+) -> None:
+    fetched_set = set(newly_fetched)
+    for prow in participants:
+        puuid = prow["puuid"]
+        if not puuid or puuid in seen_puuids:
+            continue
+        target = priority_puuids if puuid in fetched_set else other_puuids
+        target.append((puuid, tier))
+
+
 async def scrape_region(  # noqa: PLR0913 - scraper entry accepts optional BFS state
     client: RiotAPIClient,
     region: str,
@@ -494,49 +545,44 @@ async def scrape_region(  # noqa: PLR0913 - scraper entry accepts optional BFS s
     *,
     bfs_queue: deque[tuple[str, str]] | None = None,
     seen_puuids: set[str] | None = None,
+    scraped_ids_out: list[str] | None = None,
 ) -> int:
     logger.info("Starting region=%s seeds=%d days=%d max_matches=%d (bfs_q=%d)", region, seeds_target, days_back, max_matches, len(bfs_queue) if bfs_queue is not None else 0)
     seeds = await _next_seeds(client, region, seeds_target, bfs_queue, seen_puuids)
     seed_puuids = {puuid for puuid, _ in seeds}
     seen = await _discover_new_matches(client, region, seeds, days_back, max_matches, existing_match_ids or set())
+    if not seen:
+        logger.warning("Region %s produced 0 new matches", region)
+        return 0
+    sem = asyncio.Semaphore(3)
+    tasks = [_fetch_and_parse_match(client, region, mid, tier, seed_puuids, sem) for mid, tier in seen.items()]
     matches_buf, parts_buf, items_buf, scaling_buf, pairs_buf = [], [], [], [], []
     priority_puuids: list[tuple[str, str]] = []
     other_puuids: list[tuple[str, str]] = []
     mastery_hits = 0
     total_parts = 0
-    for idx, (mid, tier) in enumerate(seen.items(), 1):
-        match = await client.get_match(region, mid)
-        if not match or match.get("info", {}).get("gameDuration", 0) < 900:
+    done_count = 0
+    for coro in asyncio.as_completed(tasks):
+        done_count += 1
+        res = await coro
+        if res is None:
             continue
-        m, p, it, sc, pr = parse_match_and_timeline(match, await client.get_timeline(region, mid), region, tier)
-        hits, newly_fetched = await _enrich_match_mastery(client, region, p, seed_puuids, max_fetches=2)
+        m, p, it, sc, pr, hits, newly_fetched, mid = res
         mastery_hits += hits
         total_parts += len(p)
         if bfs_queue is not None and seen_puuids is not None:
-            fetched_set = set(newly_fetched)
-            for prow in p:
-                puuid = prow["puuid"]
-                if not puuid or puuid in seen_puuids:
-                    continue
-                if puuid in fetched_set:
-                    priority_puuids.append((puuid, tier))
-                else:
-                    other_puuids.append((puuid, tier))
+            _collect_puuids_for_bfs(p, newly_fetched, seen[mid], seen_puuids, priority_puuids, other_puuids)
         matches_buf.append(m)
         parts_buf.extend(p)
         items_buf.extend(it)
         scaling_buf.extend(sc)
         pairs_buf.extend(pr)
-        if existing_match_ids is not None:
-            existing_match_ids.add(mid)
-        if idx % 25 == 0:
-            logger.info("Region %s: scraped %d/%d matches (mastery %.1f%%)", region, idx, len(seen), mastery_hits / max(1, total_parts) * 100.0)
+        if scraped_ids_out is not None:
+            scraped_ids_out.append(mid)
+        if done_count % 25 == 0:
+            logger.info("Region %s: scraped %d/%d matches (mastery %.1f%%)", region, done_count, len(seen), mastery_hits / max(1, total_parts) * 100.0)
     if bfs_queue is not None:
-        random.shuffle(other_puuids)
-        for item in priority_puuids[: max(0, 5_000 - len(bfs_queue))]:
-            bfs_queue.appendleft(item)
-        space = max(0, 5_000 - len(bfs_queue))
-        bfs_queue.extend(other_puuids[:space])
+        _enqueue_bfs_candidates(bfs_queue, priority_puuids, other_puuids)
     if not matches_buf:
         logger.warning("Region %s produced 0 new matches", region)
         return 0
@@ -584,7 +630,6 @@ def load_scraped_parquet_into_bigquery(
 ) -> None:
     """Upload daily live Parquet partitions to GCS (optional) and append to BigQuery."""
     from google.cloud import bigquery
-    from google.cloud import storage as gcs_storage
 
     from app.storage.schema import TABLE_NAMES
 
@@ -592,7 +637,8 @@ def load_scraped_parquet_into_bigquery(
         logger.warning("No live matches.parquet found under %s/region=*/date=*/; skipping BigQuery load.", parquet_dir)
         return
     bq = bigquery.Client(project=project_id)
-    bucket = gcs_storage.Client(project=project_id).bucket(gcs_bucket) if gcs_bucket else None
+    gcs_storage = importlib.import_module("google.cloud.storage") if gcs_bucket else None
+    bucket = gcs_storage.Client(project=project_id).bucket(gcs_bucket) if gcs_storage is not None else None
     batch_id = dt.datetime.now(dt.UTC).strftime("%Y%m%dT%H%M%SZ")
     uploaded: list[Path] = []
     for table in TABLE_NAMES:
@@ -607,9 +653,14 @@ def load_scraped_parquet_into_bigquery(
         combined = pd.concat([pd.read_parquet(f) for f in files], ignore_index=True)
         if table == "matches":
             combined = combined.drop_duplicates(subset=["match_id"])
+        elif table == "participants" and "puuid" in combined.columns:
+            combined = combined.drop_duplicates(subset=["match_id", "puuid"])
         table_id = f"{project_id}.{dataset}.{table}"
         bq.load_table_from_dataframe(combined, table_id, job_config=bigquery.LoadJobConfig(write_disposition=bigquery.WriteDisposition.WRITE_APPEND)).result()
         logger.info("Appended %d live rows into BigQuery %s", len(combined), table_id)
+        if cleanup_local:
+            for f in files:
+                f.unlink(missing_ok=True)
         uploaded.extend(files)
     if cleanup_local and uploaded:
         _prune_uploaded_parquet(parquet_dir, uploaded)
@@ -628,6 +679,7 @@ async def _run_scrape_cycle(  # noqa: PLR0913 - passes persistent client and BFS
     pruned = client.prune_mastery_cache()
     if pruned:
         logger.info("Pruned %d expired mastery cache entries", pruned)
+    scraped_ids: list[str] = []
     counts = await asyncio.gather(
         *[
             scrape_region(
@@ -640,6 +692,7 @@ async def _run_scrape_cycle(  # noqa: PLR0913 - passes persistent client and BFS
                 existing,
                 bfs_queue=bfs_queues.get(r) if bfs_queues is not None else None,
                 seen_puuids=seen_puuids.get(r) if seen_puuids is not None else None,
+                scraped_ids_out=scraped_ids,
             )
             for r in regions
         ]
@@ -650,6 +703,10 @@ async def _run_scrape_cycle(  # noqa: PLR0913 - passes persistent client and BFS
         load_scraped_parquet_into_duckdb(settings.resolved_parquet_dir, str(settings.resolved_duckdb_path))
     if args.load_bigquery and total_new > 0:
         load_scraped_parquet_into_bigquery(settings.resolved_parquet_dir, settings.gcp_project_id, settings.bq_dataset, settings.gcs_bucket, args.cleanup_local)
+        if existing is not None:
+            existing.update(scraped_ids)
+    elif existing is not None:
+        existing.update(scraped_ids)
     if args.train and total_new > 0:
         from app.analytics.pipeline import run_training_pipeline
         run_training_pipeline()

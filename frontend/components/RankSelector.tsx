@@ -130,7 +130,7 @@ export function RankSelector({ value, onChange, className = "" }: RankSelectorPr
       {open && (
         <div
           role="listbox"
-          className="absolute left-0 top-[calc(100%+8px)] z-50 w-[324px] rounded-xl border border-white/[0.12] bg-[#0d1017] p-2.5 shadow-2xl shadow-black/85"
+          className="absolute left-0 top-[calc(100%+8px)] z-50 w-[min(324px,calc(100vw-24px))] rounded-xl border border-white/[0.12] bg-[#0d1017] p-2.5 shadow-2xl shadow-black/85"
         >
           <button
             type="button"

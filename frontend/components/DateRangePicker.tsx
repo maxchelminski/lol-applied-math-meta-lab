@@ -53,13 +53,13 @@ const MONTHS_SHORT = [
 function parseISO(iso: string): Date {
   const [y, m, d] = iso.split("-").map(Number);
   if (!y || !m || !d) return new Date();
-  return new Date(y, m - 1, d);
+  return new Date(Date.UTC(y, m - 1, d));
 }
 
 function toISO(d: Date): string {
-  const y = d.getFullYear();
-  const m = String(d.getMonth() + 1).padStart(2, "0");
-  const day = String(d.getDate()).padStart(2, "0");
+  const y = d.getUTCFullYear();
+  const m = String(d.getUTCMonth() + 1).padStart(2, "0");
+  const day = String(d.getUTCDate()).padStart(2, "0");
   return `${y}-${m}-${day}`;
 }
 
@@ -74,24 +74,24 @@ function formatRangeLabel(startIso: string, endIso: string): string {
   if (!startIso || !endIso) return "All Dates";
   const s = parseISO(startIso);
   const e = parseISO(endIso);
-  const sStr = `${MONTHS_SHORT[s.getMonth()]} ${s.getDate()}`;
-  const eStr = `${MONTHS_SHORT[e.getMonth()]} ${e.getDate()}`;
+  const sStr = `${MONTHS_SHORT[s.getUTCMonth()]} ${s.getUTCDate()}`;
+  const eStr = `${MONTHS_SHORT[e.getUTCMonth()]} ${e.getUTCDate()}`;
   if (startIso === endIso) {
-    return `${sStr}, ${e.getFullYear()} · 1d`;
+    return `${sStr}, ${e.getUTCFullYear()} · 1d`;
   }
   const days = diffDays(startIso, endIso);
-  if (s.getFullYear() === e.getFullYear()) {
-    return `${sStr} – ${eStr}, ${e.getFullYear()} · ${days}d`;
+  if (s.getUTCFullYear() === e.getUTCFullYear()) {
+    return `${sStr} – ${eStr}, ${e.getUTCFullYear()} · ${days}d`;
   }
-  return `${sStr}, ${s.getFullYear()} – ${eStr}, ${e.getFullYear()} · ${days}d`;
+  return `${sStr}, ${s.getUTCFullYear()} – ${eStr}, ${e.getUTCFullYear()} · ${days}d`;
 }
 
 function buildMonthGrid(year: number, month: number): (Date | null)[] {
-  const firstDay = new Date(year, month, 1).getDay();
-  const daysInMonth = new Date(year, month + 1, 0).getDate();
+  const firstDay = new Date(Date.UTC(year, month, 1)).getUTCDay();
+  const daysInMonth = new Date(Date.UTC(year, month + 1, 0)).getUTCDate();
   const cells: (Date | null)[] = [];
   for (let i = 0; i < firstDay; i++) cells.push(null);
-  for (let d = 1; d <= daysInMonth; d++) cells.push(new Date(year, month, d));
+  for (let d = 1; d <= daysInMonth; d++) cells.push(new Date(Date.UTC(year, month, d)));
   while (cells.length % 7 !== 0) cells.push(null);
   return cells;
 }
@@ -140,7 +140,7 @@ function PatchPresetSidebar({
   const allKey = minDate ?? "";
   const isAll = !startDate || startDate === allKey;
   return (
-    <div className="flex w-[124px] flex-col border-r border-white/[0.07] bg-[#0b0e15] p-2">
+    <div className="flex w-full sm:w-[124px] flex-col border-b sm:border-b-0 sm:border-r border-white/[0.07] bg-[#0b0e15] p-2">
       <span className="px-2 pb-1 pt-1 text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
         Patches
       </span>
@@ -253,13 +253,13 @@ export function DateRangePicker({
     setOpen((v) => !v);
   };
 
-  const viewYear = viewDate.getFullYear();
-  const viewMonth = viewDate.getMonth();
+  const viewYear = viewDate.getUTCFullYear();
+  const viewMonth = viewDate.getUTCMonth();
   const minD = useMemo(() => (minDate ? parseISO(minDate) : null), [minDate]);
   const canGoPrev =
     !minD ||
-    viewYear > minD.getFullYear() ||
-    (viewYear === minD.getFullYear() && viewMonth > minD.getMonth());
+    viewYear > minD.getUTCFullYear() ||
+    (viewYear === minD.getUTCFullYear() && viewMonth > minD.getUTCMonth());
   const cells = useMemo(() => buildMonthGrid(viewYear, viewMonth), [viewYear, viewMonth]);
 
   const previewStart = useMemo(() => {
@@ -330,7 +330,7 @@ export function DateRangePicker({
     const todayIso = toISO(new Date());
     const end = maxDate && maxDate > todayIso ? parseISO(maxDate) : new Date();
     const start = new Date(end);
-    start.setDate(end.getDate() - days);
+    start.setUTCDate(end.getUTCDate() - days);
     const raw = toISO(start);
     const sIso = minDate && raw < minDate ? minDate : raw;
     const eIso = toISO(end);
@@ -343,7 +343,7 @@ export function DateRangePicker({
 
   const shiftMonth = (delta: number) => {
     if (delta < 0 && !canGoPrev) return;
-    setViewDate(new Date(viewYear, viewMonth + delta, 1));
+    setViewDate(new Date(Date.UTC(viewYear, viewMonth + delta, 1)));
   };
 
   return (
@@ -364,7 +364,7 @@ export function DateRangePicker({
       </button>
 
       {open && (
-        <div className="absolute left-0 top-[calc(100%+8px)] z-50 flex overflow-hidden rounded-xl border border-white/[0.12] bg-[#0d1017] shadow-2xl shadow-black/85">
+        <div className="absolute left-0 top-[calc(100%+8px)] z-50 flex flex-col sm:flex-row max-w-[calc(100vw-24px)] overflow-hidden rounded-xl border border-white/[0.12] bg-[#0d1017] shadow-2xl shadow-black/85">
           <PatchPresetSidebar
             unlocked={unlockedPatches}
             nextUpcoming={nextUpcoming}
@@ -451,7 +451,7 @@ export function DateRangePicker({
                         inRange
                       )}`}
                     >
-                      {date.getDate()}
+                      {date.getUTCDate()}
                     </button>
                   </div>
                 );

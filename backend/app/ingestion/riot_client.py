@@ -43,19 +43,28 @@ class TokenBucket:
         self.capacity = capacity
         self.tokens = capacity
         self.updated_at = time.monotonic()
+        self._pause_until = 0.0
         self._lock = asyncio.Lock()
+
+    async def backoff(self, seconds: float) -> None:
+        async with self._lock:
+            self._pause_until = max(self._pause_until, time.monotonic() + max(0.0, seconds))
+            self.tokens = 0.0
 
     async def acquire(self) -> None:
         while True:
             async with self._lock:
                 now = time.monotonic()
-                elapsed = now - self.updated_at
-                self.updated_at = now
-                self.tokens = min(self.capacity, self.tokens + elapsed * self.rate)
-                if self.tokens >= 1.0:
-                    self.tokens -= 1.0
-                    return
-                wait_time = (1.0 - self.tokens) / self.rate
+                if now < self._pause_until:
+                    wait_time = self._pause_until - now
+                else:
+                    elapsed = now - self.updated_at
+                    self.updated_at = now
+                    self.tokens = min(self.capacity, self.tokens + elapsed * self.rate)
+                    if self.tokens >= 1.0:
+                        self.tokens -= 1.0
+                        return
+                    wait_time = (1.0 - self.tokens) / self.rate
             await asyncio.sleep(wait_time)
 
 
@@ -76,6 +85,8 @@ class MasteryCache:
         if db_path is not None:
             db_path.parent.mkdir(parents=True, exist_ok=True)
             self._conn = sqlite3.connect(str(db_path))
+            self._conn.execute("PRAGMA journal_mode=WAL;")
+            self._conn.execute("PRAGMA synchronous=NORMAL;")
             self._conn.execute(
                 "CREATE TABLE IF NOT EXISTS player_mastery ("
                 "puuid TEXT PRIMARY KEY, "
@@ -180,24 +191,34 @@ class RiotAPIClient:
 
     async def _get(self, host_key: str, url: str, params: dict[str, Any] | None = None) -> Any:
         limiter = self._limiter(host_key)
-        for attempt in range(self.max_retries):
+        http_attempts = 0
+        rate_limit_hits = 0
+        while http_attempts < self.max_retries:
             await limiter.acquire()
             try:
                 resp = await self._client.get(url, params=params)
                 if resp.status_code == 429:
-                    retry_after = float(resp.headers.get("Retry-After", "5"))
-                    logger.warning("429 on %s; sleeping %.1fs", host_key, retry_after)
-                    await asyncio.sleep(retry_after + 0.5)
+                    rate_limit_hits += 1
+                    try:
+                        retry_after = float(resp.headers.get("Retry-After", "5"))
+                    except ValueError:
+                        retry_after = 5.0
+                    logger.warning("429 on %s; shared backoff %.1fs", host_key, retry_after)
+                    await limiter.backoff(retry_after + 0.5)
+                    if rate_limit_hits >= 4:
+                        logger.warning("Too many 429s on %s for %s; skipping", host_key, url)
+                        return None
                     continue
                 if resp.status_code == 404:
                     return None
                 resp.raise_for_status()
                 return resp.json()
             except httpx.HTTPError as exc:
-                if attempt == self.max_retries - 1:
+                http_attempts += 1
+                if http_attempts >= self.max_retries:
                     logger.warning("Failed %s after %d attempts: %s", url, self.max_retries, exc)
                     return None
-                await asyncio.sleep(2.0 ** attempt)
+                await asyncio.sleep(2.0 ** (http_attempts - 1))
         return None
 
     async def get_league_entries(

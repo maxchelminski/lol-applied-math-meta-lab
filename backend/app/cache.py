@@ -15,6 +15,20 @@ from app.config import get_settings
 
 logger = logging.getLogger(__name__)
 
+_MAX_INFLIGHT_LOCKS = 512
+
+_GoogleAPIError: type[Exception]
+_NotFound: type[Exception]
+try:
+    from google.api_core.exceptions import GoogleAPIError as _GoogleAPIError
+    from google.api_core.exceptions import NotFound as _NotFound
+except ImportError:  # pragma: no cover - optional in local duckdb-only env
+    _GoogleAPIError = RuntimeError
+    _NotFound = FileNotFoundError
+
+_GCS_READ_ERRORS = (_NotFound, _GoogleAPIError, OSError, ValueError, TypeError, AttributeError, RuntimeError)
+_GCS_WRITE_ERRORS = (_GoogleAPIError, OSError, ValueError, RuntimeError)
+
 
 class TTLCache:
     """Bounded, thread-safe TTL cache using LRU eviction when full."""
@@ -57,19 +71,31 @@ class TTLCache:
 
 
 _inflight_guard = threading.Lock()
-_inflight_locks: dict[Any, threading.Lock] = {}
+_inflight_locks: OrderedDict[Any, threading.Lock] = OrderedDict()
 
 
 def get_inflight_lock(key: Any) -> threading.Lock:
-    """Return a per-key Lock so concurrent cache misses only compute once (single-flight)."""
+    """Return a bounded per-key Lock so concurrent cache misses only compute once."""
     with _inflight_guard:
         lock = _inflight_locks.get(key)
-        if lock is None:
-            lock = threading.Lock()
-            _inflight_locks[key] = lock
+        if lock is not None:
+            _inflight_locks.move_to_end(key)
+            return lock
+        while len(_inflight_locks) >= _MAX_INFLIGHT_LOCKS:
+            evicted = False
+            for old_key, old_lock in list(_inflight_locks.items()):
+                if not old_lock.locked():
+                    del _inflight_locks[old_key]
+                    evicted = True
+                    break
+            if not evicted:
+                break
+        lock = threading.Lock()
+        _inflight_locks[key] = lock
         return lock
 
 
+_gcs_lock = threading.Lock()
 _gcs_client: Any | None = None
 
 
@@ -78,10 +104,12 @@ def _get_gcs_bucket() -> Any | None:
     cfg = get_settings()
     if cfg.storage_backend.lower() != "bigquery" or not cfg.gcs_bucket:
         return None
-    if _gcs_client is None:
-        gcs_storage = importlib.import_module("google.cloud.storage")
-        _gcs_client = gcs_storage.Client(project=cfg.gcp_project_id or None)
-    return _gcs_client.bucket(cfg.gcs_bucket)
+    with _gcs_lock:
+        if _gcs_client is None:
+            gcs_storage = importlib.import_module("google.cloud.storage")
+            _gcs_client = gcs_storage.Client(project=cfg.gcp_project_id or None)
+        client = _gcs_client
+    return client.bucket(cfg.gcs_bucket)
 
 
 def read_gcs_snapshot(blob_name: str) -> tuple[dict[str, Any] | None, float]:
@@ -91,15 +119,17 @@ def read_gcs_snapshot(blob_name: str) -> tuple[dict[str, Any] | None, float]:
         if bucket is None:
             return None, math.inf
         blob = bucket.blob(f"cache/{blob_name}")
-        if not blob.exists():
-            return None, math.inf
         envelope = json.loads(blob.download_as_text())
+        if not isinstance(envelope, dict):
+            return None, math.inf
         ts = float(envelope.get("ts", 0.0))
         data = envelope.get("data")
         if not isinstance(data, dict):
             return None, math.inf
         return data, max(0.0, time.time() - ts)
-    except (OSError, ValueError, RuntimeError) as exc:
+    except _NotFound:
+        return None, math.inf
+    except _GCS_READ_ERRORS as exc:
         logger.warning("GCS snapshot read failed for %s: %s", blob_name, exc)
         return None, math.inf
 
@@ -119,7 +149,7 @@ def write_gcs_snapshot_async(blob_name: str, payload: dict[str, Any]) -> None:
                 json.dumps({"ts": time.time(), "data": payload}),
                 content_type="application/json",
             )
-        except (OSError, ValueError, RuntimeError) as exc:
+        except _GCS_WRITE_ERRORS as exc:
             logger.warning("GCS snapshot write failed for %s: %s", blob_name, exc)
 
     threading.Thread(target=_upload, daemon=True).start()
@@ -131,6 +161,7 @@ spectral_cache = TTLCache(max_size=64, ttl_seconds=1800.0)
 metadata_cache = TTLCache(max_size=4, ttl_seconds=900.0)
 champion_detail_cache = TTLCache(max_size=128, ttl_seconds=1800.0)
 champion_items_cache = TTLCache(max_size=128, ttl_seconds=1800.0)
+matchup_detail_cache = TTLCache(max_size=128, ttl_seconds=1800.0)
 
 
 def clear_caches() -> None:
@@ -141,3 +172,4 @@ def clear_caches() -> None:
     metadata_cache.clear()
     champion_detail_cache.clear()
     champion_items_cache.clear()
+    matchup_detail_cache.clear()

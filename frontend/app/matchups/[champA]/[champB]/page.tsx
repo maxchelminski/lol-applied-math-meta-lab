@@ -186,6 +186,7 @@ function MatchupSummaryStrip({ data }: { data: MatchupResponse | null }) {
 }
 
 function useMatchupData(champA: number, champB: number, q: string) {
+  const [retryTick, setRetryTick] = useState(0);
   const key = `${champA}:${champB}:${q}`;
   const [req, setReq] = useState<{ key: string; state: AsyncState<MatchupResponse> }>({
     key: "",
@@ -198,23 +199,38 @@ function useMatchupData(champA: number, champB: number, q: string) {
         if (active) setReq({ key, state: { status: "ready", data } });
       })
       .catch((err: unknown) => {
-        if (active) setReq({ key, state: { status: "error", error: err instanceof Error ? err.message : "Failed" } });
+        if (active) setReq({ key, state: { status: "error", error: err instanceof Error ? err.message : "Failed to load matchup" } });
       });
     return () => {
       active = false;
     };
-  }, [champA, champB, q, key]);
+  }, [champA, champB, q, key, retryTick]);
   return {
     data: req.state.status === "ready" ? req.state.data : null,
+    error: req.key === key && req.state.status === "error" ? req.state.error : null,
     loading: req.key !== key || req.state.status === "loading",
+    retry: () => {
+      setReq({ key: "", state: { status: "loading" } });
+      setRetryTick((t) => t + 1);
+    },
   };
 }
 
 function buildCombinedScaling(data: MatchupResponse | null) {
-  return (data?.scaling_a.points ?? []).map((pa, idx) => ({
-    minute: pa.minute,
-    a: pa.power_per_min ?? pa.causal_lift,
-    b: data?.scaling_b.points[idx]?.power_per_min ?? data?.scaling_b.points[idx]?.causal_lift ?? 0,
+  if (!data) return [];
+  const mapA = new Map<number, number>();
+  const mapB = new Map<number, number>();
+  for (const pt of data.scaling_a.points) {
+    mapA.set(pt.minute, pt.power_per_min ?? pt.causal_lift);
+  }
+  for (const pt of data.scaling_b.points) {
+    mapB.set(pt.minute, pt.power_per_min ?? pt.causal_lift);
+  }
+  const minutes = Array.from(new Set([...mapA.keys(), ...mapB.keys()])).sort((x, y) => x - y);
+  return minutes.map((minute) => ({
+    minute,
+    a: mapA.get(minute) ?? 0,
+    b: mapB.get(minute) ?? 0,
   }));
 }
 
@@ -248,9 +264,15 @@ export default function MatchupPage() {
   });
 
   useEffect(() => {
+    let active = true;
     apiFetch<{ champions: ChampionMetaRow[] }>(`/api/v1/meta${q}`)
-      .then((res) => setRoster(res.champions))
+      .then((res) => {
+        if (active) setRoster(res.champions);
+      })
       .catch(() => {});
+    return () => {
+      active = false;
+    };
   }, [q]);
 
   const roleA = resolveMatchupRole(searchParams.get("roleA"), roster, champA);
@@ -264,7 +286,7 @@ export default function MatchupPage() {
     role_b: roleB || undefined,
   });
 
-  const { data, loading } = useMatchupData(champA, champB, matchupQuery);
+  const { data, error, loading, retry } = useMatchupData(champA, champB, matchupQuery);
 
   const allPickerChampions = useMemo(
     () => roster.map((c) => ({ champion_id: c.champion_id, name: c.name, icon_url: c.icon_url })),
@@ -342,9 +364,22 @@ export default function MatchupPage() {
         </section>
 
         {loading || !data ? (
-          <div className="py-20 text-center text-zinc-500 text-sm">
-            Loading matchup analysis…
-          </div>
+          error !== null && !loading ? (
+            <div className="surface-card py-20 px-6 text-center space-y-3">
+              <div className="text-sm text-rose-300">Failed to load matchup analysis: {error}</div>
+              <button
+                type="button"
+                onClick={retry}
+                className="rounded-lg bg-white/[0.06] px-3.5 py-1.5 text-xs font-medium text-zinc-200 ring-1 ring-white/[0.1] hover:bg-white/[0.1] transition-colors cursor-pointer"
+              >
+                Retry
+              </button>
+            </div>
+          ) : (
+            <div className="py-20 text-center text-zinc-500 text-sm">
+              Loading matchup analysis…
+            </div>
+          )
         ) : (
           <>
             <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
