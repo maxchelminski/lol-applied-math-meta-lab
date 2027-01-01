@@ -76,7 +76,7 @@ class MasteryCache:
         db_path: Path | None = None,
         *,
         ttl_sec: int = 7 * 86_400,
-        max_mem_entries: int = 20_000,
+        max_mem_entries: int = 512,
     ) -> None:
         self.ttl_sec = ttl_sec
         self.max_mem_entries = max_mem_entries
@@ -87,6 +87,8 @@ class MasteryCache:
             self._conn = sqlite3.connect(str(db_path))
             self._conn.execute("PRAGMA journal_mode=WAL;")
             self._conn.execute("PRAGMA synchronous=NORMAL;")
+            self._conn.execute("PRAGMA cache_size=-2000;")
+            self._conn.execute("PRAGMA temp_store=FILE;")
             self._conn.execute(
                 "CREATE TABLE IF NOT EXISTS player_mastery ("
                 "puuid TEXT PRIMARY KEY, "

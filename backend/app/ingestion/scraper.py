@@ -8,6 +8,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import datetime as dt
+import gc
 import importlib
 import logging
 import random
@@ -187,7 +188,6 @@ def _undo_last_item(
 def _parse_timeline(
     timeline: dict[str, Any] | None,
     match_row: dict[str, Any],
-    part_rows: list[dict[str, Any]],
     pid_map: dict[int, dict[str, Any]],
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     if not timeline or "info" not in timeline:
@@ -323,7 +323,7 @@ def parse_match_and_timeline(
         "winning_team": 100 if any(p["teamId"] == 100 and p["win"] for p in info["participants"]) else 200,
     }
     part_rows, pid_map, teams = _parse_participants(info, match_id, match_date, region, avg_tier)
-    item_rows, scaling_rows = _parse_timeline(timeline, match_row, part_rows, pid_map)
+    item_rows, scaling_rows = _parse_timeline(timeline, match_row, pid_map)
     pair_rows = _build_pair_rows(teams, match_date, region, avg_tier, elo)
     return match_row, part_rows, item_rows, scaling_rows, pair_rows
 
@@ -658,9 +658,7 @@ def load_scraped_parquet_into_bigquery(
         table_id = f"{project_id}.{dataset}.{table}"
         bq.load_table_from_dataframe(combined, table_id, job_config=bigquery.LoadJobConfig(write_disposition=bigquery.WriteDisposition.WRITE_APPEND)).result()
         logger.info("Appended %d live rows into BigQuery %s", len(combined), table_id)
-        if cleanup_local:
-            for f in files:
-                f.unlink(missing_ok=True)
+        del combined
         uploaded.extend(files)
     if cleanup_local and uploaded:
         _prune_uploaded_parquet(parquet_dir, uploaded)
@@ -703,13 +701,12 @@ async def _run_scrape_cycle(  # noqa: PLR0913 - passes persistent client and BFS
         load_scraped_parquet_into_duckdb(settings.resolved_parquet_dir, str(settings.resolved_duckdb_path))
     if args.load_bigquery and total_new > 0:
         load_scraped_parquet_into_bigquery(settings.resolved_parquet_dir, settings.gcp_project_id, settings.bq_dataset, settings.gcs_bucket, args.cleanup_local)
-        if existing is not None:
-            existing.update(scraped_ids)
-    elif existing is not None:
+    if existing is not None:
         existing.update(scraped_ids)
     if args.train and total_new > 0:
         from app.analytics.pipeline import run_training_pipeline
         run_training_pipeline()
+    gc.collect()
     return total_new
 
 
@@ -727,6 +724,8 @@ async def main() -> None:
     args = parser.parse_args()
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    logging.getLogger("httpcore").setLevel(logging.WARNING)
     settings = get_settings()
     if not settings.riot_api_key:
         raise SystemExit("RIOT_API_KEY is required to run the live scraper. Use seed_demo for local dev.")

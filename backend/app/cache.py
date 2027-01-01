@@ -1,4 +1,4 @@
-"""Thread-safe in-memory TTL cache for analytics bundles and API responses."""
+"""Thread-safe in-memory TTL cache with single-flight computation and GCS SWR snapshots."""
 
 from __future__ import annotations
 
@@ -9,13 +9,12 @@ import math
 import threading
 import time
 from collections import OrderedDict
+from collections.abc import Callable
 from typing import Any
 
 from app.config import get_settings
 
 logger = logging.getLogger(__name__)
-
-_MAX_INFLIGHT_LOCKS = 512
 
 _GoogleAPIError: type[Exception]
 _NotFound: type[Exception]
@@ -30,16 +29,17 @@ _GCS_READ_ERRORS = (_NotFound, _GoogleAPIError, OSError, ValueError, TypeError, 
 _GCS_WRITE_ERRORS = (_GoogleAPIError, OSError, ValueError, RuntimeError)
 
 
-class TTLCache:
-    """Bounded, thread-safe TTL cache using LRU eviction when full."""
+class TTLCache[T]:
+    """Bounded, thread-safe TTL cache with LRU eviction and per-key single-flight computation."""
 
     def __init__(self, max_size: int = 64, ttl_seconds: float = 1800.0) -> None:
         self.max_size = max_size
         self.ttl_seconds = ttl_seconds
         self._lock = threading.Lock()
-        self._store: OrderedDict[Any, tuple[float, Any]] = OrderedDict()
+        self._store: OrderedDict[Any, tuple[float, T]] = OrderedDict()
+        self._inflight: dict[Any, threading.Lock] = {}
 
-    def get(self, key: Any) -> Any | None:
+    def get(self, key: Any) -> T | None:
         now = time.monotonic()
         with self._lock:
             entry = self._store.get(key)
@@ -52,7 +52,7 @@ class TTLCache:
             self._store.move_to_end(key)
             return value
 
-    def set(self, key: Any, value: Any) -> None:
+    def set(self, key: Any, value: T) -> None:
         expires_at = time.monotonic() + self.ttl_seconds
         with self._lock:
             if key in self._store:
@@ -61,42 +61,35 @@ class TTLCache:
             while len(self._store) > self.max_size:
                 self._store.popitem(last=False)
 
+    def get_or_compute(self, key: Any, compute: Callable[[], T]) -> T:
+        """Return cached value or compute once per key under a per-key lock."""
+        cached = self.get(key)
+        if cached is not None:
+            return cached
+        with self._lock:
+            key_lock = self._inflight.setdefault(key, threading.Lock())
+        with key_lock:
+            cached = self.get(key)
+            if cached is not None:
+                return cached
+            value = compute()
+            self.set(key, value)
+            return value
+
     def clear(self) -> None:
         with self._lock:
             self._store.clear()
+            self._inflight.clear()
 
     def __len__(self) -> int:
         with self._lock:
             return len(self._store)
 
 
-_inflight_guard = threading.Lock()
-_inflight_locks: OrderedDict[Any, threading.Lock] = OrderedDict()
-
-
-def get_inflight_lock(key: Any) -> threading.Lock:
-    """Return a bounded per-key Lock so concurrent cache misses only compute once."""
-    with _inflight_guard:
-        lock = _inflight_locks.get(key)
-        if lock is not None:
-            _inflight_locks.move_to_end(key)
-            return lock
-        while len(_inflight_locks) >= _MAX_INFLIGHT_LOCKS:
-            evicted = False
-            for old_key, old_lock in list(_inflight_locks.items()):
-                if not old_lock.locked():
-                    del _inflight_locks[old_key]
-                    evicted = True
-                    break
-            if not evicted:
-                break
-        lock = threading.Lock()
-        _inflight_locks[key] = lock
-        return lock
-
-
 _gcs_lock = threading.Lock()
 _gcs_client: Any | None = None
+_swr_guard = threading.Lock()
+_swr_refreshing: set[str] = set()
 
 
 def _get_gcs_bucket() -> Any | None:
@@ -118,15 +111,10 @@ def read_gcs_snapshot(blob_name: str) -> tuple[dict[str, Any] | None, float]:
         bucket = _get_gcs_bucket()
         if bucket is None:
             return None, math.inf
-        blob = bucket.blob(f"cache/{blob_name}")
-        envelope = json.loads(blob.download_as_text())
-        if not isinstance(envelope, dict):
+        envelope = json.loads(bucket.blob(f"cache/{blob_name}").download_as_text())
+        if not isinstance(envelope, dict) or not isinstance(envelope.get("data"), dict):
             return None, math.inf
-        ts = float(envelope.get("ts", 0.0))
-        data = envelope.get("data")
-        if not isinstance(data, dict):
-            return None, math.inf
-        return data, max(0.0, time.time() - ts)
+        return envelope["data"], max(0.0, time.time() - float(envelope.get("ts", 0.0)))
     except _NotFound:
         return None, math.inf
     except _GCS_READ_ERRORS as exc:
@@ -134,42 +122,92 @@ def read_gcs_snapshot(blob_name: str) -> tuple[dict[str, Any] | None, float]:
         return None, math.inf
 
 
-def write_gcs_snapshot_async(blob_name: str, payload: dict[str, Any]) -> None:
-    """Write a JSON snapshot to GCS in a background daemon thread."""
-    if get_settings().storage_backend.lower() != "bigquery" or not get_settings().gcs_bucket:
-        return
+def _write_gcs_snapshot(blob_name: str, payload: dict[str, Any]) -> None:
+    try:
+        bucket = _get_gcs_bucket()
+        if bucket is None:
+            return
+        bucket.blob(f"cache/{blob_name}").upload_from_string(
+            json.dumps({"ts": time.time(), "data": payload}),
+            content_type="application/json",
+        )
+    except _GCS_WRITE_ERRORS as exc:
+        logger.warning("GCS snapshot write failed for %s: %s", blob_name, exc)
 
-    def _upload() -> None:
+
+def get_with_gcs_swr(
+    cache: TTLCache[dict[str, Any]],
+    key: Any,
+    blob_name: str,
+    stale_after_sec: float,
+    compute: Callable[[], dict[str, Any]],
+) -> dict[str, Any]:
+    """True stale-while-revalidate backed by RAM cache and GCS JSON snapshots.
+
+    Never blocks a cold-start request on a stale snapshot: any existing GCS snapshot is
+    returned immediately while a single-flight background thread refreshes it if older
+    than `stale_after_sec`. Only computes synchronously when no snapshot exists at all.
+    """
+    cached = cache.get(key)
+    if cached is not None:
+        return cached
+
+    snap, age = read_gcs_snapshot(blob_name)
+    if snap is not None:
+        cache.set(key, snap)
+        if age > stale_after_sec:
+            _trigger_swr_refresh(cache, key, blob_name, compute)
+        return snap
+
+    def _compute_and_persist() -> dict[str, Any]:
+        fresh = compute()
+        threading.Thread(target=_write_gcs_snapshot, args=(blob_name, fresh), daemon=True).start()
+        return fresh
+
+    return cache.get_or_compute(key, _compute_and_persist)
+
+
+def _trigger_swr_refresh(
+    cache: TTLCache[dict[str, Any]],
+    key: Any,
+    blob_name: str,
+    compute: Callable[[], dict[str, Any]],
+) -> None:
+    with _swr_guard:
+        if blob_name in _swr_refreshing:
+            return
+        _swr_refreshing.add(blob_name)
+
+    def _refresh() -> None:
         try:
-            bucket = _get_gcs_bucket()
-            if bucket is None:
-                return
-            blob = bucket.blob(f"cache/{blob_name}")
-            blob.upload_from_string(
-                json.dumps({"ts": time.time(), "data": payload}),
-                content_type="application/json",
-            )
-        except _GCS_WRITE_ERRORS as exc:
-            logger.warning("GCS snapshot write failed for %s: %s", blob_name, exc)
+            fresh = compute()
+            cache.set(key, fresh)
+            _write_gcs_snapshot(blob_name, fresh)
+        except (RuntimeError, ValueError, OSError, _GoogleAPIError) as exc:
+            logger.warning("Background SWR refresh failed for %s: %s", blob_name, exc)
+        finally:
+            with _swr_guard:
+                _swr_refreshing.discard(blob_name)
 
-    threading.Thread(target=_upload, daemon=True).start()
+    threading.Thread(target=_refresh, daemon=True).start()
 
 
-pair_bundle_cache = TTLCache(max_size=64, ttl_seconds=1800.0)
-meta_cache = TTLCache(max_size=64, ttl_seconds=1800.0)
-spectral_cache = TTLCache(max_size=64, ttl_seconds=1800.0)
-metadata_cache = TTLCache(max_size=4, ttl_seconds=900.0)
-champion_detail_cache = TTLCache(max_size=128, ttl_seconds=1800.0)
-champion_items_cache = TTLCache(max_size=128, ttl_seconds=1800.0)
-matchup_detail_cache = TTLCache(max_size=128, ttl_seconds=1800.0)
+pair_bundle_cache: TTLCache[dict[str, Any]] = TTLCache(max_size=64, ttl_seconds=1800.0)
+meta_cache: TTLCache[dict[str, Any]] = TTLCache(max_size=64, ttl_seconds=1800.0)
+metadata_cache: TTLCache[dict[str, Any]] = TTLCache(max_size=4, ttl_seconds=900.0)
+champion_detail_cache: TTLCache[dict[str, Any]] = TTLCache(max_size=128, ttl_seconds=1800.0)
+champion_items_cache: TTLCache[Any] = TTLCache(max_size=128, ttl_seconds=1800.0)
+matchup_detail_cache: TTLCache[dict[str, Any]] = TTLCache(max_size=128, ttl_seconds=1800.0)
 
 
 def clear_caches() -> None:
     """Clear all module-level analytics caches."""
-    pair_bundle_cache.clear()
-    meta_cache.clear()
-    spectral_cache.clear()
-    metadata_cache.clear()
-    champion_detail_cache.clear()
-    champion_items_cache.clear()
-    matchup_detail_cache.clear()
+    for c in (
+        pair_bundle_cache,
+        meta_cache,
+        metadata_cache,
+        champion_detail_cache,
+        champion_items_cache,
+        matchup_detail_cache,
+    ):
+        c.clear()

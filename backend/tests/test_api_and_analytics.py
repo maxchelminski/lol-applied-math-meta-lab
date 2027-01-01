@@ -576,3 +576,41 @@ def test_replace_partition_validation() -> None:
         repo.replace_partition("participants", "2026-12-31", pd.DataFrame())
     with pytest.raises(ValueError, match="Invalid partition date format"):
         repo.replace_partition("item_events_scored", "2026/12/31", pd.DataFrame())
+
+
+def test_gcs_swr_serves_stale_snapshot_immediately_and_refreshes_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    import threading
+    import time
+
+    import app.cache as cache_mod
+
+    local_cache: cache_mod.TTLCache[dict[str, object]] = cache_mod.TTLCache(max_size=4, ttl_seconds=60.0)
+    stale_payload = {"champions": [{"champion_id": 1}], "total_matches_sampled": 10}
+    fresh_payload = {"champions": [{"champion_id": 1}, {"champion_id": 2}], "total_matches_sampled": 20}
+    refresh_done = threading.Event()
+    compute_calls = 0
+    written: list[tuple[str, dict[str, object]]] = []
+
+    monkeypatch.setattr(cache_mod, "read_gcs_snapshot", lambda _name: (stale_payload, 7200.0))
+
+    def _fake_write(name: str, payload: dict[str, object]) -> None:
+        written.append((name, payload))
+        refresh_done.set()
+
+    monkeypatch.setattr(cache_mod, "_write_gcs_snapshot", _fake_write)
+
+    def _slow_compute() -> dict[str, object]:
+        nonlocal compute_calls
+        compute_calls += 1
+        time.sleep(0.05)
+        return fresh_payload
+
+    t0 = time.monotonic()
+    res = cache_mod.get_with_gcs_swr(local_cache, "k", "meta_test.json", stale_after_sec=1200.0, compute=_slow_compute)
+    elapsed = time.monotonic() - t0
+    assert res == stale_payload
+    assert elapsed < 0.04  # Returned immediately without waiting for slow compute
+    assert refresh_done.wait(timeout=2.0)
+    assert compute_calls == 1
+    assert local_cache.get("k") == fresh_payload
+    assert written == [("meta_test.json", fresh_payload)]
