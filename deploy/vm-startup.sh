@@ -58,7 +58,7 @@ export RIOT_API_KEY
 
 cd /opt/league-meta-lab/backend
 exec /opt/league-meta-lab/backend/.venv/bin/python -m app.ingestion.scraper \
-  --regions na1,euw1,kr,oc1 \
+  --regions na1,euw1,kr,vn2 \
   --seeds-per-region 250 \
   --days 3 \
   --max-matches-per-region 400 \

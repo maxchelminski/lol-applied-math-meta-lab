@@ -16,6 +16,8 @@ const REGION_OPTIONS = [
   { value: "na1", label: "NA" },
   { value: "euw1", label: "EUW" },
   { value: "kr", label: "KR" },
+  { value: "vn2", label: "VN" },
+  { value: "oc1", label: "OCE" },
 ];
 
 const ROLES: { value: string; label: string }[] = [
