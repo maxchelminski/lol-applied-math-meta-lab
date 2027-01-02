@@ -212,8 +212,7 @@ function PowerCurveCard({ data }: { data: ChampionDetailResponse }) {
         <div>
           <h2 className="text-[15px] font-semibold text-white">Power Over the Game</h2>
           <p className="text-xs text-zinc-500 mt-0.5">
-            How fast this champion gains or loses win chance vs an average champ in their role
-            {" · "}
+            Win chance gained per minute ·{" "}
             <span className="text-zinc-200">{formatScalingLabel(data.scaling.archetype)}</span>
           </p>
         </div>
@@ -257,7 +256,7 @@ function PowerCurveCard({ data }: { data: ChampionDetailResponse }) {
             <Tooltip
               contentStyle={{ backgroundColor: "#141824", border: "1px solid rgba(255,255,255,0.1)", borderRadius: 10, fontSize: 12 }}
               labelFormatter={(val, payload) => {
-                const row = payload?.[0]?.payload as CurveDatum | undefined;
+                const row = payload[0]?.payload as CurveDatum | undefined;
                 if (isLevel) {
                   const lv = row?.level ?? val;
                   return row?.avg_minute !== undefined
@@ -368,6 +367,17 @@ function RoleSelectorBar({
 
 type HeroKpi = { label: string; value: string; cls: string; sub?: string; title?: string };
 
+function masteryKpi(delta: number | null): HeroKpi {
+  if (delta === null) {
+    return { label: "Mastery Gain", value: "—", cls: "text-zinc-500" };
+  }
+  return {
+    label: "Mastery Gain",
+    value: `${delta >= 0 ? "+" : ""}${delta.toFixed(1)}%`,
+    cls: delta >= 0 ? "text-emerald-300" : "text-rose-300",
+  };
+}
+
 function buildHeroKpis(c: ChampionDetailResponse["champion"]): HeroKpi[] {
   const blindTier = c.blindability === null ? null : formatBlindPickTier(c.blindability);
   const fitTier = formatTeamFitTier(c.centrality);
@@ -394,11 +404,7 @@ function buildHeroKpis(c: ChampionDetailResponse["champion"]): HeroKpi[] {
       cls: fitTier.cls,
       title: "How steady this champion's win rate stays across different teammates (0–100). Higher = fits any comp; lower = synergy-driven (swings more with specific allies).",
     },
-    {
-      label: "Mastery Gain",
-      value: c.mastery_delta === null ? "—" : `${c.mastery_delta >= 0 ? "+" : ""}${c.mastery_delta.toFixed(1)}%`,
-      cls: c.mastery_delta === null ? "text-zinc-500" : c.mastery_delta >= 0 ? "text-emerald-300" : "text-rose-300",
-    },
+    masteryKpi(c.mastery_delta),
   ];
 }
 
@@ -470,7 +476,7 @@ function ChampionHero({
           <div>
             <h1 className="text-3xl font-semibold tracking-tight text-white">{c.name}</h1>
             <RoleSelectorBar
-              roles={data.role_distribution ?? []}
+              roles={data.role_distribution}
               activeRole={activeRole}
               onSelectRole={onSelectRole}
             />
@@ -486,7 +492,7 @@ function ChampionHero({
           {kpis.map((kpi) => (
             <div key={kpi.label} title={kpi.title} className="rounded-xl bg-[#07090e]/75 backdrop-blur-sm border border-white/[0.07] px-4 py-3 text-right min-w-[112px]">
               <div className="text-[10px] font-medium uppercase tracking-wider text-zinc-500 whitespace-nowrap">
-                {kpi.label === "True Spread σ" ? <>True Spread <span className="normal-case">σ</span></> : kpi.label}
+                {kpi.label}
               </div>
               <div className={`text-lg font-mono tabular-nums font-semibold mt-1 ${kpi.cls}`}>{kpi.value}</div>
               {kpi.sub && <div className="text-[10px] text-zinc-500 mt-0.5 whitespace-nowrap">{kpi.sub}</div>}
@@ -595,6 +601,80 @@ function ItemsErrorNotice({ error }: { error: string | null }) {
   );
 }
 
+function ChampionAnalyticsBody({
+  data,
+  champId,
+  activeRole,
+  loading,
+  context,
+  onContextChange,
+  itemSlots,
+  selectedItems,
+  onToggleItem,
+  onClearSelected,
+  itemsError,
+  itemsLoading,
+  conditionedMatches,
+  onSelectRole,
+}: {
+  data: ChampionDetailResponse;
+  champId: number;
+  activeRole: string;
+  loading: boolean;
+  context: string;
+  onContextChange: (ctx: string) => void;
+  itemSlots: ItemSlotRow[];
+  selectedItems: Record<number, number>;
+  onToggleItem: (slotIndex: number, itemId: number) => void;
+  onClearSelected: () => void;
+  itemsError: string | null;
+  itemsLoading: boolean;
+  conditionedMatches: number | null;
+  onSelectRole: (role: string) => void;
+}) {
+  return (
+    <div className={`space-y-6 transition-opacity ${loading ? "opacity-70" : "opacity-100"}`}>
+      <ChampionHero data={data} activeRole={activeRole} onSelectRole={onSelectRole} />
+      <ItemsErrorNotice error={itemsError} />
+      <ItemWPATable
+        slots={itemSlots}
+        context={context}
+        onContextChange={onContextChange}
+        showContextBar={true}
+        selectedItems={selectedItems}
+        onToggleItem={onToggleItem}
+        onClearSelected={onClearSelected}
+        loading={itemsLoading}
+        conditionedMatches={conditionedMatches}
+      />
+      {data.runes.primary_trees.length > 0 && (
+        <RuneTreePanel
+          champId={champId}
+          primaryTrees={data.runes.primary_trees}
+          secondaryTrees={data.runes.secondary_trees_grid}
+          statShardGrid={data.runes.stat_shard_grid}
+        />
+      )}
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+        <PowerCurveCard data={data} />
+        <MasteryCurveCard data={data} />
+      </div>
+      <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+        <PairCard title="Best Synergies" subtitle="Best teammates" rows={data.synergies} champId={champId} />
+        <PairCard title="Strong Against (Lane)" subtitle="Best lane matchups" rows={data.counters_strong} champId={champId} linkMatchup />
+        <PairCard title="Weak Against (Lane)" subtitle="Hardest lane matchups" rows={data.counters_weak} champId={champId} linkMatchup />
+      </div>
+      {data.offlane_counters && data.offlane_counters.length > 0 && (
+        <OfflaneCountersTable
+          champId={champId}
+          myRole={activeRole !== "ALL" ? activeRole : data.champion.role}
+          rows={data.offlane_counters}
+        />
+      )}
+    </div>
+  );
+}
+
 export default function ChampionDetailPage() {
   const params = useParams<{ id: string }>();
   const champId = Number(params.id);
@@ -657,79 +737,25 @@ export default function ChampionDetailPage() {
         {data === null ? (
           <ChampionStatusView error={error} onRetry={retry} />
         ) : (
-          <div className={`space-y-6 transition-opacity ${loading ? "opacity-70" : "opacity-100"}`}>
-            <ChampionHero
-              data={data}
-              activeRole={filters.role}
-              onSelectRole={(role) => {
-                setFilters((prev) => ({ ...prev, role }));
-                setSelectionState({ champId, items: {} });
-              }}
-            />
-
-            <ItemsErrorNotice error={itemsError} />
-
-            {/* Item WPA Table */}
-            <ItemWPATable
-              slots={itemSlots}
-              context={context}
-              onContextChange={setContext}
-              showContextBar={true}
-              selectedItems={selectedItems}
-              onToggleItem={handleToggleItem}
-              onClearSelected={handleClearSelected}
-              loading={itemsLoading}
-              conditionedMatches={conditionedMatches}
-            />
-
-            {data.runes.primary_trees.length > 0 && (
-              <RuneTreePanel
-                champId={champId}
-                primaryTrees={data.runes.primary_trees}
-                secondaryTrees={data.runes.secondary_trees_grid}
-                statShardGrid={data.runes.stat_shard_grid}
-              />
-            )}
-
-            {/* 2-Column Analytical Row */}
-            <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-              <PowerCurveCard data={data} />
-
-              <MasteryCurveCard data={data} />
-            </div>
-
-            {/* 3-Column Matchups & Synergies */}
-            <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-              <PairCard
-                title="Best Synergies"
-                subtitle="Odds-ratio normalized ally delta"
-                rows={data.synergies}
-                champId={champId}
-              />
-              <PairCard
-                title="Strong Against (Lane)"
-                subtitle="Click any matchup for deep dive"
-                rows={data.counters_strong}
-                champId={champId}
-                linkMatchup
-              />
-              <PairCard
-                title="Weak Against (Lane)"
-                subtitle="Worst regularized lane matchups"
-                rows={data.counters_weak}
-                champId={champId}
-                linkMatchup
-              />
-            </div>
-
-            {data.offlane_counters && data.offlane_counters.length > 0 && (
-              <OfflaneCountersTable
-                champId={champId}
-                myRole={filters.role !== "ALL" ? filters.role : data.champion.role}
-                rows={data.offlane_counters}
-              />
-            )}
-          </div>
+          <ChampionAnalyticsBody
+            data={data}
+            champId={champId}
+            activeRole={filters.role}
+            loading={loading}
+            context={context}
+            onContextChange={setContext}
+            itemSlots={itemSlots}
+            selectedItems={selectedItems}
+            onToggleItem={handleToggleItem}
+            onClearSelected={handleClearSelected}
+            itemsError={itemsError}
+            itemsLoading={itemsLoading}
+            conditionedMatches={conditionedMatches}
+            onSelectRole={(role) => {
+              setFilters((prev) => ({ ...prev, role }));
+              setSelectionState({ champId, items: {} });
+            }}
+          />
         )}
       </main>
     </div>

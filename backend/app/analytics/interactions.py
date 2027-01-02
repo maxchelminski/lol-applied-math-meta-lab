@@ -5,8 +5,8 @@ Methodologies (Joseph Zinski, videos 3t5dEYyLua0 & j7tOMY-HAsk):
   - Odds-Ratio expected win rates:
       Synergy: O_exp = (O(p_A) * O(p_B)) / O(p_global)
       Counter: O_exp = O(p_A) / O(p_B)
-  - Strong EB shrinkage (prior_weight=300) matching true League matchup spread (~2-3%).
-  - Unbiased binomial-noise-corrected True Spread σ per opposing role using expected_wr.
+  - Empirical 5x5 role-pair EB shrinkage & DOF-corrected noise variance.
+  - Vectorized 1D penalized REML over contiguous NumPy slices.
   - Low-sample gating (returns None instead of fake 0.00% / 100 blindability).
 """
 
@@ -22,8 +22,17 @@ from scipy.stats import norm
 from app.ddragon import ddragon
 
 ALL_ROLES = ["TOP", "JUNGLE", "MID", "BOT", "SUPPORT"]
+_ROLE_TO_IDX: dict[str, int] = {r: i for i, r in enumerate(ALL_ROLES)}
 MIN_ROLE_GAMES_FOR_SPREAD = 40
 MIN_ROLE_GAMES_FOR_BASE_WR = 15
+
+_TAU2_GRID = np.geomspace(1e-6, 0.01, 49)
+_LOG_TAU2_GRID = np.log(_TAU2_GRID)
+_LAMBDA_GRID = np.geomspace(0.05, 8.0, 49)
+_LOG_LAMBDA_GRID = np.log(_LAMBDA_GRID)
+_MATRIX_GLOBAL_PRIOR_SD = 0.70
+_MATRIX_CELL_PRIOR_SD = 0.65
+_LAMBDA_PRIOR_LOG_SD = 0.50
 
 
 def _odds(p: np.ndarray) -> np.ndarray:
@@ -34,6 +43,39 @@ def _odds(p: np.ndarray) -> np.ndarray:
 def _from_odds(o: np.ndarray) -> np.ndarray:
     o_clip = np.clip(o, 0.02, 50.0)
     return np.asarray(o_clip / (1.0 + o_clip), dtype=float)
+
+
+def _roles_to_idx(series: pd.Series) -> np.ndarray:
+    mapped = series.astype(str).str.upper().map(_ROLE_TO_IDX)
+    return np.asarray(mapped.fillna(-1).to_numpy(dtype=np.int64), dtype=np.int64)
+
+
+def _extract_reml_arrays(df: pd.DataFrame) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Extract (games, raw_delta, noise_var) NumPy float64 arrays once per DataFrame."""
+    n = df["games"].to_numpy(dtype=np.float64)
+    d = df["raw_delta"].to_numpy(dtype=np.float64)
+    if "noise_var" in df.columns:
+        v = np.maximum(df["noise_var"].to_numpy(dtype=np.float64), 1e-8)
+    else:
+        p_exp = np.clip(df["expected_wr"].to_numpy(dtype=np.float64), 0.05, 0.95)
+        v = (p_exp * (1.0 - p_exp)) / np.maximum(n, 1.0)
+    return n, d, v
+
+
+def _group_slice_bounds(keys: tuple[np.ndarray, ...]) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Sort by composite integer keys and return (order, starts, ends) for contiguous slices."""
+    total = len(keys[0])
+    if total == 0:
+        empty = np.empty(0, dtype=np.int64)
+        return empty, empty, empty
+    order = np.lexsort(keys[::-1])
+    changed = np.zeros(total, dtype=bool)
+    for k in keys:
+        sk = k[order]
+        changed[1:] |= sk[1:] != sk[:-1]
+    starts = np.flatnonzero(np.concatenate(([True], changed[1:])))
+    ends = np.concatenate((starts[1:], [total]))
+    return order, starts, ends
 
 
 def _base_champ_stats(
@@ -65,6 +107,22 @@ def _base_champ_stats(
     return role_wr, champ_wr, role_games, champ_games, global_wr
 
 
+def _lookup_champ_role_metric(
+    champs: pd.Series,
+    roles_upper: pd.Series,
+    role_map: dict[tuple[int, str], float],
+    champ_map: dict[int, float],
+    default: float,
+) -> np.ndarray:
+    pair_idx = pd.MultiIndex.from_arrays([champs.astype(int), roles_upper])
+    from_role = pair_idx.map(role_map)
+    from_champ = champs.astype(int).map(champ_map)
+    return np.asarray(
+        pd.Series(from_role).fillna(from_champ.reset_index(drop=True)).fillna(default).to_numpy(dtype=np.float64),
+        dtype=np.float64,
+    )
+
+
 def compute_regularized_pairs(
     pair_df: pd.DataFrame,
     participants_df: pd.DataFrame,
@@ -92,29 +150,19 @@ def compute_regularized_pairs(
         return pd.DataFrame(columns=cols)
 
     role_wr, champ_wr, role_games, champ_games, global_wr = _base_champ_stats(participants_df)
-    p_a = np.array(
-        [role_wr.get((int(c), str(r).upper()), champ_wr.get(int(c), global_wr)) for c, r in zip(df["champ_a"], df["role_a"], strict=False)],
-        dtype=float,
-    )
-    p_b = np.array(
-        [role_wr.get((int(c), str(r).upper()), champ_wr.get(int(c), global_wr)) for c, r in zip(df["champ_b"], df["role_b"], strict=False)],
-        dtype=float,
-    )
+    ra_upper = df["role_a"].astype(str).str.upper()
+    rb_upper = df["role_b"].astype(str).str.upper()
+    p_a = _lookup_champ_role_metric(df["champ_a"], ra_upper, role_wr, champ_wr, global_wr)
+    p_b = _lookup_champ_role_metric(df["champ_b"], rb_upper, role_wr, champ_wr, global_wr)
     o_a, o_b = _odds(p_a), _odds(p_b)
     o_global = float(_odds(np.array([global_wr]))[0])
     exp_wr = _from_odds((o_a * o_b) / o_global) if relation == "synergy" else _from_odds(o_a / o_b)
 
-    games_f = df["games"].astype(float).to_numpy()
-    raw_wr = df["wins"].astype(float).to_numpy() / np.maximum(games_f, 1.0)
+    games_f = df["games"].to_numpy(dtype=np.float64)
+    raw_wr = df["wins"].to_numpy(dtype=np.float64) / np.maximum(games_f, 1.0)
     raw_delta = raw_wr - exp_wr
-    na = np.array(
-        [role_games.get((int(c), str(r).upper()), champ_games.get(int(c), 100.0)) for c, r in zip(df["champ_a"], df["role_a"], strict=False)],
-        dtype=float,
-    )
-    nb = np.array(
-        [role_games.get((int(c), str(r).upper()), champ_games.get(int(c), 100.0)) for c, r in zip(df["champ_b"], df["role_b"], strict=False)],
-        dtype=float,
-    )
+    na = _lookup_champ_role_metric(df["champ_a"], ra_upper, role_games, champ_games, 100.0)
+    nb = _lookup_champ_role_metric(df["champ_b"], rb_upper, role_games, champ_games, 100.0)
     alpha_a = games_f / np.maximum(na + 25.0, games_f)
     alpha_b = games_f / np.maximum(nb + 25.0, games_f)
     dof_factor = np.clip(1.0 - alpha_a - alpha_b + 2.0 * alpha_a * alpha_b, 0.25, 1.0)
@@ -125,32 +173,22 @@ def compute_regularized_pairs(
     df["noise_var"] = (p_clip * (1.0 - p_clip) / np.maximum(games_f, 1.0)) * dof_factor
     role_matrix = compute_role_spread_matrix(df)
     low_cap, high_cap = (100.0, 5000.0) if relation == "counter" else (500.0, 8000.0)
-    eff_prior = np.array(
-        [
-            float(
-                np.clip(
-                    0.25 / max(role_matrix.get((str(ra).upper(), str(rb).upper()), 0.008), 0.002) ** 2,
-                    low_cap,
-                    high_cap,
-                )
-            )
-            for ra, rb in zip(df["role_a"], df["role_b"], strict=False)
-        ],
-        dtype=float,
+    prior_lookup = {
+        k: float(np.clip(0.25 / max(val, 0.002) ** 2, low_cap, high_cap))
+        for k, val in role_matrix.items()
+    }
+    default_prior = float(np.clip(0.25 / (0.008**2), low_cap, high_cap))
+    eff_prior = (
+        pd.MultiIndex.from_arrays([ra_upper, rb_upper])
+        .map(prior_lookup)
+        .to_series()
+        .fillna(default_prior)
+        .to_numpy(dtype=np.float64)
     )
     _ = prior_weight  # retained for signature compatibility; replaced by empirical role-pair EB prior
     df["shrunk_delta"] = (games_f / (games_f + eff_prior)) * raw_delta
     df.attrs["role_spread_matrix"] = role_matrix
     return df
-
-
-_TAU2_GRID = np.geomspace(1e-6, 0.01, 49)
-_LOG_TAU2_GRID = np.log(_TAU2_GRID)
-_LAMBDA_GRID = np.geomspace(0.05, 8.0, 49)
-_LOG_LAMBDA_GRID = np.log(_LAMBDA_GRID)
-_MATRIX_GLOBAL_PRIOR_SD = 0.70
-_MATRIX_CELL_PRIOR_SD = 0.65
-_LAMBDA_PRIOR_LOG_SD = 0.50
 
 
 def _reml_loglik_grid(d: np.ndarray, v: np.ndarray, tau2_grid: np.ndarray | None = None) -> np.ndarray:
@@ -188,34 +226,15 @@ def _map_param_from_ll(
     return float(math.exp(log_val))
 
 
-def _frame_reml_ll(sub_df: pd.DataFrame, tau2_grid: np.ndarray | None = None) -> np.ndarray | None:
-    """REML log-likelihood grid for one frame of pairwise deltas (None if too sparse)."""
-    if len(sub_df) < 2 or float(sub_df["games"].sum()) < MIN_ROLE_GAMES_FOR_SPREAD:
+def _slice_reml_ll(
+    n: np.ndarray,
+    d: np.ndarray,
+    v: np.ndarray,
+    tau2_grid: np.ndarray | None = None,
+) -> np.ndarray | None:
+    if len(d) < 2 or float(np.sum(n)) < MIN_ROLE_GAMES_FOR_SPREAD:
         return None
-    n = sub_df["games"].astype(float).to_numpy()
-    d = sub_df["raw_delta"].astype(float).to_numpy()
-    if "noise_var" in sub_df.columns:
-        v = np.maximum(sub_df["noise_var"].astype(float).to_numpy(), 1e-8)
-    else:
-        p_exp = np.clip(sub_df["expected_wr"].astype(float).to_numpy(), 0.05, 0.95)
-        v = (p_exp * (1.0 - p_exp)) / np.maximum(n, 1.0)
     return _reml_loglik_grid(d, v, tau2_grid)
-
-
-def _cell_reml_ll(sub_df: pd.DataFrame) -> np.ndarray | None:
-    """Sum within-champion REML log-likelihoods inside one (role_a, role_b) cell."""
-    if sub_df.empty:
-        return None
-    if "champ_a" not in sub_df.columns:
-        return _frame_reml_ll(sub_df)
-    total_ll = np.zeros_like(_TAU2_GRID)
-    has_data = False
-    for _, cgrp in sub_df.groupby("champ_a"):
-        ll_c = _frame_reml_ll(cgrp)
-        if ll_c is not None:
-            total_ll += ll_c
-            has_data = True
-    return total_ll if has_data else None
 
 
 def _symmetrize_cell_lls(raw_lls: dict[tuple[str, str], np.ndarray]) -> tuple[dict[tuple[str, str], np.ndarray], np.ndarray]:
@@ -242,12 +261,33 @@ def compute_role_spread_matrix(pairs_df: pd.DataFrame) -> dict[tuple[str, str], 
     """Compute exact symmetric, mirror-deduplicated 5x5 (role_a, role_b) spread matrix."""
     if pairs_df.empty or "role_a" not in pairs_df.columns or "role_b" not in pairs_df.columns:
         return {(ra, rb): 0.008 for ra in ALL_ROLES for rb in ALL_ROLES}
+
+    ra_idx = _roles_to_idx(pairs_df["role_a"])
+    rb_idx = _roles_to_idx(pairs_df["role_b"])
+    valid = (ra_idx >= 0) & (rb_idx >= 0)
+    if not np.any(valid):
+        return {(ra, rb): 0.008 for ra in ALL_ROLES for rb in ALL_ROLES}
+
+    n_all, d_all, v_all = _extract_reml_arrays(pairs_df)
+    ra_v, rb_v = ra_idx[valid], rb_idx[valid]
+    n_v, d_v, v_v = n_all[valid], d_all[valid], v_all[valid]
+    ca_v = pairs_df["champ_a"].to_numpy(dtype=np.int64)[valid] if "champ_a" in pairs_df.columns else np.zeros(len(ra_v), dtype=np.int64)
+
+    order, starts, ends = _group_slice_bounds((ra_v, rb_v, ca_v))
+    ra_s, rb_s = ra_v[order], rb_v[order]
+    n_s, d_s, v_s = n_v[order], d_v[order], v_v[order]
+
     raw_lls: dict[tuple[str, str], np.ndarray] = {}
-    for ra in ALL_ROLES:
-        for rb in ALL_ROLES:
-            ll_cell = _cell_reml_ll(pairs_df[(pairs_df["role_a"] == ra) & (pairs_df["role_b"] == rb)])
-            if ll_cell is not None:
-                raw_lls[(ra, rb)] = ll_cell
+    for s, e in zip(starts, ends, strict=False):
+        ll_c = _slice_reml_ll(n_s[s:e], d_s[s:e], v_s[s:e])
+        if ll_c is None:
+            continue
+        cell = (ALL_ROLES[int(ra_s[s])], ALL_ROLES[int(rb_s[s])])
+        if cell in raw_lls:
+            raw_lls[cell] += ll_c
+        else:
+            raw_lls[cell] = ll_c.copy()
+
     sym_lls, global_ll = _symmetrize_cell_lls(raw_lls)
     global_var = _map_param_from_ll(global_ll, _LOG_TAU2_GRID, math.log(0.008**2), _MATRIX_GLOBAL_PRIOR_SD)
     log_global = math.log(max(global_var, 1e-6))
@@ -266,44 +306,67 @@ def _score_from_lambda(lam: float, scale: float = 0.25) -> float:
     return round(float(np.clip(50.0 + 50.0 * math.tanh(log_sigma_ratio / scale), 0.0, 100.0)), 1)
 
 
-def _pooled_role_spreads(
-    grp: pd.DataFrame,
+def _index_champ_role_slices(
+    df: pd.DataFrame,
+) -> tuple[dict[int, dict[str, dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]]]], dict[int, dict[str, float]]]:
+    """One-pass vectorized grouping into champ_id -> role_a -> role_b -> (n, d, v) slices."""
+    ca = df["champ_a"].to_numpy(dtype=np.int64)
+    ra_idx = _roles_to_idx(df["role_a"]) if "role_a" in df.columns else np.full(len(df), _ROLE_TO_IDX["MID"], dtype=np.int64)
+    rb_idx = _roles_to_idx(df["role_b"]) if "role_b" in df.columns else np.full(len(df), _ROLE_TO_IDX["MID"], dtype=np.int64)
+    n_all, d_all, v_all = _extract_reml_arrays(df)
+
+    order, starts, ends = _group_slice_bounds((ca, ra_idx, rb_idx))
+    ca_s, ra_s, rb_s = ca[order], ra_idx[order], rb_idx[order]
+    n_s, d_s, v_s = n_all[order], d_all[order], v_all[order]
+
+    slices: dict[int, dict[str, dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]]]] = {}
+    totals: dict[int, dict[str, float]] = {}
+    for s, e in zip(starts, ends, strict=False):
+        cid = int(ca_s[s])
+        ri, rbi = int(ra_s[s]), int(rb_s[s])
+        if ri < 0 or rbi < 0:
+            continue
+        ra_name, rb_name = ALL_ROLES[ri], ALL_ROLES[rbi]
+        n_sl = n_s[s:e]
+        slices.setdefault(cid, {}).setdefault(ra_name, {})[rb_name] = (n_sl, d_s[s:e], v_s[s:e])
+        totals.setdefault(cid, {})[ra_name] = totals.get(cid, {}).get(ra_name, 0.0) + float(np.sum(n_sl))
+    return slices, totals
+
+
+def _pooled_role_spreads_from_slices(
+    role_slices: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]],
     my_role: str,
     matrix: dict[tuple[str, str], float],
     *,
     target_roles: list[str] | None = None,
     prior_log_sd: float = _LAMBDA_PRIOR_LOG_SD,
-) -> tuple[float, dict[str, float], list[float]]:
-    """Estimate one pooled variance ratio lambda_c across roles, then refine per-role display."""
+) -> tuple[float, dict[str, float]]:
+    """Estimate pooled variance ratio lambda_c across roles, then refine per-role display."""
     roles = target_roles or ALL_ROLES
     total_ll = np.zeros_like(_LAMBDA_GRID)
-    role_frames: dict[str, pd.DataFrame] = {}
     has_data = False
     for role in roles:
+        sl = role_slices.get(role)
+        if sl is None:
+            continue
         prior_var = matrix.get((my_role, role), 0.008) ** 2
-        r_grp = grp[grp["role_b"] == role]
-        role_frames[role] = r_grp
-        if not r_grp.empty:
-            ll_lam = _frame_reml_ll(r_grp, _LAMBDA_GRID * prior_var)
-            if ll_lam is not None:
-                total_ll += ll_lam
-                has_data = True
+        ll_lam = _slice_reml_ll(sl[0], sl[1], sl[2], _LAMBDA_GRID * prior_var)
+        if ll_lam is not None:
+            total_ll += ll_lam
+            has_data = True
     lam = _map_param_from_ll(total_ll, _LOG_LAMBDA_GRID, 0.0, prior_log_sd) if has_data else 1.0
     role_spreads: dict[str, float] = {}
-    sigmas: list[float] = []
     for role in roles:
         anchored_var = lam * (matrix.get((my_role, role), 0.008) ** 2)
-        r_grp = role_frames[role]
-        ll_r = _frame_reml_ll(r_grp) if not r_grp.empty else None
+        sl = role_slices.get(role)
+        ll_r = _slice_reml_ll(sl[0], sl[1], sl[2]) if sl is not None else None
         var_r = (
             _map_param_from_ll(ll_r, _LOG_TAU2_GRID, math.log(max(anchored_var, 1e-6)), 0.45)
             if ll_r is not None
             else anchored_var
         )
-        sigma = math.sqrt(var_r)
-        role_spreads[role] = round(sigma * 100.0, 2)
-        sigmas.append(sigma)
-    return lam, role_spreads, sigmas
+        role_spreads[role] = round(math.sqrt(var_r) * 100.0, 2)
+    return lam, role_spreads
 
 
 def compute_synergy_team_fit(
@@ -313,35 +376,30 @@ def compute_synergy_team_fit(
     """Role-aware pooled-REML synergy Team Fit (0-100 continuous around role baseline)."""
     if synergy_df.empty:
         return {}
-    syn_matrix = synergy_role_matrix or compute_role_spread_matrix(synergy_df)
+    cached_mat = synergy_df.attrs.get("role_spread_matrix")
+    syn_matrix = synergy_role_matrix or (cached_mat if isinstance(cached_mat, dict) else compute_role_spread_matrix(synergy_df))
+    slices, totals = _index_champ_role_slices(synergy_df)
     out: dict[int, float] = {}
-    for cid, grp in synergy_df.groupby("champ_a"):
-        cid_i = int(cid)
-        if "role_a" in grp.columns:
-            role_totals = grp.groupby("role_a")["games"].sum()
-            my_role = str(role_totals.idxmax()).upper() if not role_totals.empty else "MID"
-            role_grp = grp[grp["role_a"].str.upper() == my_role]
-        else:
-            my_role = "MID"
-            role_grp = grp
-        total_games = float(role_grp["games"].sum())
-        if (total_games / 4.0) < 50.0:
-            out[cid_i] = 50.0
+    for cid, role_map in slices.items():
+        role_totals = totals[cid]
+        my_role = max(role_totals, key=lambda r: role_totals[r]) if role_totals else "MID"
+        if (role_totals.get(my_role, 0.0) / 4.0) < 50.0:
+            out[cid] = 50.0
             continue
         ally_roles = [r for r in ALL_ROLES if r != my_role]
-        lam, _, _ = _pooled_role_spreads(role_grp, my_role, syn_matrix, target_roles=ally_roles, prior_log_sd=_LAMBDA_PRIOR_LOG_SD)
-        out[cid_i] = _score_from_lambda(lam)
+        lam, _ = _pooled_role_spreads_from_slices(role_map[my_role], my_role, syn_matrix, target_roles=ally_roles)
+        out[cid] = _score_from_lambda(lam)
     return out
 
 
 def _role_blind_entry(
-    role_grp: pd.DataFrame,
+    role_slices: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]],
+    total_games: float,
     role_name: str,
     matrix: dict[tuple[str, str], float],
     counter_threshold: float,
 ) -> dict[str, Any]:
-    total_games = float(role_grp["games"].sum())
-    lam, role_spreads, _ = _pooled_role_spreads(role_grp, role_name, matrix)
+    lam, role_spreads = _pooled_role_spreads_from_slices(role_slices, role_name, matrix)
     baseline = math.sqrt(sum(matrix.get((role_name, r), 0.008) ** 2 for r in ALL_ROLES))
     sigma_total = math.sqrt(lam) * baseline
     if (total_games / 5.0) >= 50.0:
@@ -367,29 +425,23 @@ def compute_blindability_details(
     """Compute pooled-REML 5-role draft spread & per-role blindability per champion."""
     if counters_all_roles_df.empty:
         return {}
-    matrix = role_spread_matrix or compute_role_spread_matrix(counters_all_roles_df)
+    cached_mat = counters_all_roles_df.attrs.get("role_spread_matrix")
+    matrix = role_spread_matrix or (cached_mat if isinstance(cached_mat, dict) else compute_role_spread_matrix(counters_all_roles_df))
+    slices, totals = _index_champ_role_slices(counters_all_roles_df)
     out: dict[int, dict[str, Any]] = {}
 
-    for cid, grp in counters_all_roles_df.groupby("champ_a"):
-        cid_i = int(cid)
+    for cid, role_map in slices.items():
+        role_totals = totals[cid]
+        my_role = max(role_totals, key=lambda r: role_totals[r]) if role_totals else "MID"
         by_role: dict[str, dict[str, Any]] = {}
         role_spreads_by_role: dict[str, dict[str, float]] = {}
-        if "role_a" in grp.columns:
-            role_totals = grp.groupby("role_a")["games"].sum()
-            my_role = str(role_totals.idxmax()).upper() if not role_totals.empty else "MID"
-            for ra, ra_grp in grp.groupby(grp["role_a"].str.upper()):
-                ra_str = str(ra).upper()
-                entry = _role_blind_entry(ra_grp, ra_str, matrix, counter_threshold)
-                by_role[ra_str] = entry
-                role_spreads_by_role[ra_str] = entry["role_spreads"]
-        else:
-            my_role = "MID"
-            entry = _role_blind_entry(grp, my_role, matrix, counter_threshold)
-            by_role[my_role] = entry
-            role_spreads_by_role[my_role] = entry["role_spreads"]
+        for ra_str, rb_slices in role_map.items():
+            entry = _role_blind_entry(rb_slices, role_totals.get(ra_str, 0.0), ra_str, matrix, counter_threshold)
+            by_role[ra_str] = entry
+            role_spreads_by_role[ra_str] = entry["role_spreads"]
 
         primary = by_role[my_role]
-        out[cid_i] = {
+        out[cid] = {
             **primary,
             "role_spreads_by_role": role_spreads_by_role,
             "by_role": by_role,
@@ -411,7 +463,6 @@ def format_champion_pairs(
     if sub.empty:
         return [], []
 
-    # Game-weighted rollup across role pairs
     sub["_exp_w"] = sub["expected_wr"].astype(float) * sub["games"].astype(float)
     sub["_shrunk_w"] = sub["shrunk_delta"].astype(float) * sub["games"].astype(float)
     sub = sub.groupby("champ_b", as_index=False).agg(

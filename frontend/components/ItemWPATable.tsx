@@ -173,18 +173,18 @@ function computeTooltipStyle(hovered: HoveredState | null) {
 }
 
 function ItemHeaderBar({
-  title,
-  subtitle,
-  showContextBar,
-  context,
+  title = "Item Builds",
+  subtitle = "Win rate added vs. similar game states",
+  showContextBar = true,
+  context = "all",
   onContextChange,
   sortBy,
   setSortBy,
 }: {
-  title: string;
+  title?: string;
   subtitle?: string;
-  showContextBar: boolean;
-  context: string;
+  showContextBar?: boolean;
+  context?: string;
   onContextChange?: (ctx: string) => void;
   sortBy: "pick_rate" | "wpa";
   setSortBy: (v: "pick_rate" | "wpa") => void;
@@ -299,13 +299,130 @@ function ConditionedChipBar({
   );
 }
 
+function ItemSlotStrip({
+  slot,
+  sortBy,
+  selectedItemId,
+  onToggleItem,
+  onHover,
+  onLeave,
+}: {
+  slot: ItemSlotRow;
+  sortBy: "pick_rate" | "wpa";
+  selectedItemId?: number;
+  onToggleItem?: (slotIndex: number, itemId: number) => void;
+  onHover: (e: React.MouseEvent<HTMLElement>, item: ItemWPA, slotLabel: string) => void;
+  onLeave: () => void;
+}) {
+  const isInteractive = Boolean(onToggleItem);
+  const sortedItems = [...slot.items].sort((a, b) =>
+    sortBy === "wpa" ? b.wpa - a.wpa : b.pick_rate - a.pick_rate
+  );
+  return (
+    <div className="flex overflow-hidden rounded-lg border border-white/[0.07] bg-[#0b0e15]">
+      <div className="flex w-[76px] shrink-0 select-none flex-col items-center justify-center border-r border-white/[0.07] bg-[#0e121b] py-2">
+        <div className="flex h-[48px] flex-col items-center justify-center">
+          {renderSlotTitle(slot.slot_index, slot.slot_label)}
+        </div>
+        <div className="flex h-[19px] items-center justify-center text-[10.5px] font-semibold text-emerald-400">
+          WPA
+        </div>
+        <div className="flex h-[18px] items-center justify-center text-[10.5px] font-medium text-zinc-300">
+          Pick Rate
+        </div>
+        <div className="flex h-[16px] items-center justify-center text-[10px] text-zinc-500">
+          Games
+        </div>
+      </div>
+
+      <div className="lol-scroll flex flex-1 gap-0.5 overflow-x-auto px-1.5 py-2">
+        {sortedItems.map((item) => {
+          const isSelected = selectedItemId === item.item_id;
+          const cellClassName = `flex w-[54px] shrink-0 flex-col items-center rounded-md py-0.5 transition-all ${
+            isInteractive ? "cursor-pointer" : "cursor-default"
+          } ${
+            isSelected
+              ? "scale-[1.03] bg-emerald-500/15 ring-2 ring-emerald-400 shadow-[0_0_12px_rgba(52,211,153,0.2)]"
+              : "hover:bg-white/[0.05]"
+          }`;
+          const innerContent = (
+            <>
+              <div className="relative flex h-[48px] items-center justify-center">
+                {item.icon_url ? (
+                  <img
+                    src={item.icon_url}
+                    alt={item.name}
+                    className="h-10 w-10 rounded-[5px] object-cover ring-1 ring-white/15"
+                    loading="lazy"
+                  />
+                ) : (
+                  <div className="flex h-10 w-10 items-center justify-center rounded-[5px] bg-white/[0.05] text-[10px] font-medium text-zinc-500 ring-1 ring-white/10">
+                    {item.name.slice(0, 2)}
+                  </div>
+                )}
+                {isSelected && (
+                  <span className="absolute -right-0.5 top-0.5 flex h-3.5 w-3.5 items-center justify-center rounded-full bg-emerald-400 text-[#07090e] shadow-sm ring-1 ring-[#0b0e15]">
+                    <Check className="h-2.5 w-2.5 stroke-[3]" />
+                  </span>
+                )}
+              </div>
+              <div className={`flex h-[19px] items-center justify-center font-mono text-[11.5px] font-semibold ${wpaColorClass(item.wpa)}`}>
+                {formatWPA(item.wpa)}
+              </div>
+              <div className="flex h-[18px] items-center justify-center font-mono text-[11px] text-zinc-200">
+                {item.pick_rate.toFixed(1)}
+              </div>
+              <div className="flex h-[16px] items-center justify-center font-mono text-[10px] text-zinc-500">
+                {item.games.toLocaleString()}
+              </div>
+            </>
+          );
+
+          return isInteractive ? (
+            <button
+              key={item.item_id}
+              type="button"
+              aria-pressed={isSelected}
+              onClick={() => onToggleItem?.(slot.slot_index, item.item_id)}
+              onMouseEnter={(e) => onHover(e, item, slot.slot_label)}
+              onMouseLeave={onLeave}
+              className={cellClassName}
+            >
+              {innerContent}
+            </button>
+          ) : (
+            <div
+              key={item.item_id}
+              onMouseEnter={(e) => onHover(e, item, slot.slot_label)}
+              onMouseLeave={onLeave}
+              className={cellClassName}
+            >
+              {innerContent}
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
+function buildItemMetaMap(slots: ItemSlotRow[]): Map<number, { name: string; icon_url: string }> {
+  const map = new Map<number, { name: string; icon_url: string }>();
+  for (const slot of slots) {
+    for (const item of slot.items) {
+      map.set(item.item_id, { name: item.name, icon_url: item.icon_url });
+    }
+  }
+  return map;
+}
+
 export function ItemWPATable({
   slots,
-  context = "all",
+  context,
   onContextChange,
-  showContextBar = true,
-  title = "Item Power (Win Rate Added)",
-  subtitle = "How much each item helps you win compared to similar games at the same gold & time",
+  showContextBar,
+  title,
+  subtitle,
   selectedItems,
   onToggleItem,
   onClearSelected,
@@ -315,15 +432,7 @@ export function ItemWPATable({
   const [sortBy, setSortBy] = useState<"pick_rate" | "wpa">("pick_rate");
   const [hovered, setHovered] = useState<HoveredState | null>(null);
 
-  const itemMetaMap = useMemo(() => {
-    const map = new Map<number, { name: string; icon_url: string }>();
-    for (const slot of slots) {
-      for (const item of slot.items) {
-        map.set(item.item_id, { name: item.name, icon_url: item.icon_url });
-      }
-    }
-    return map;
-  }, [slots]);
+  const itemMetaMap = useMemo(() => buildItemMetaMap(slots), [slots]);
 
   const orderedSlots = useMemo(() => buildOrderedSlots(slots), [slots]);
 
@@ -331,8 +440,6 @@ export function ItemWPATable({
     () => orderSelectedEntries(selectedItems, itemMetaMap),
     [selectedItems, itemMetaMap]
   );
-
-  const isInteractive = Boolean(onToggleItem);
 
   const handleMouseEnter = (
     e: React.MouseEvent<HTMLElement>,
@@ -369,7 +476,7 @@ export function ItemWPATable({
       {selectedEntries.length > 0 && (
         <ConditionedChipBar
           entries={selectedEntries}
-          conditionedMatches={conditionedMatches ?? null}
+          conditionedMatches={conditionedMatches}
           onToggleItem={onToggleItem}
           onClearSelected={onClearSelected}
         />
@@ -397,113 +504,17 @@ export function ItemWPATable({
             </div>
           ) : (
             <div className="space-y-1.5">
-              {orderedSlots.map((slot) => {
-                const sortedItems = [...slot.items].sort((a, b) =>
-                  sortBy === "wpa" ? b.wpa - a.wpa : b.pick_rate - a.pick_rate
-                );
-
-                return (
-                  <div
-                    key={slot.slot_index}
-                    className="flex overflow-hidden rounded-lg border border-white/[0.07] bg-[#0b0e15]"
-                  >
-                    {/* Sticky left label column */}
-                    <div className="flex w-[76px] shrink-0 select-none flex-col items-center justify-center border-r border-white/[0.07] bg-[#0e121b] py-2">
-                      <div className="flex h-[48px] flex-col items-center justify-center">
-                        {renderSlotTitle(slot.slot_index, slot.slot_label)}
-                      </div>
-                      <div className="flex h-[19px] items-center justify-center text-[10.5px] font-semibold text-emerald-400">
-                        WPA
-                      </div>
-                      <div className="flex h-[18px] items-center justify-center text-[10.5px] font-medium text-zinc-300">
-                        Pick Rate
-                      </div>
-                      <div className="flex h-[16px] items-center justify-center text-[10px] text-zinc-500">
-                        Games
-                      </div>
-                    </div>
-
-                    {/* Tight horizontal scrollable item strip matching Lolalytics density */}
-                    <div className="lol-scroll flex flex-1 gap-0.5 overflow-x-auto px-1.5 py-2">
-                      {sortedItems.map((item) => {
-                        const isSelected =
-                          selectedItems?.[slot.slot_index] === item.item_id;
-                        const cellClassName = `flex w-[54px] shrink-0 flex-col items-center rounded-md py-0.5 transition-all ${
-                          isInteractive ? "cursor-pointer" : "cursor-default"
-                        } ${
-                          isSelected
-                            ? "scale-[1.03] bg-emerald-500/15 ring-2 ring-emerald-400 shadow-[0_0_12px_rgba(52,211,153,0.2)]"
-                            : "hover:bg-white/[0.05]"
-                        }`;
-
-                        const innerContent = (
-                          <>
-                            <div className="relative flex h-[48px] items-center justify-center">
-                              {item.icon_url ? (
-                                <img
-                                  src={item.icon_url}
-                                  alt={item.name}
-                                  className="h-10 w-10 rounded-[5px] object-cover ring-1 ring-white/15"
-                                  loading="lazy"
-                                />
-                              ) : (
-                                <div className="flex h-10 w-10 items-center justify-center rounded-[5px] bg-white/[0.05] text-[10px] font-medium text-zinc-500 ring-1 ring-white/10">
-                                  {item.name.slice(0, 2)}
-                                </div>
-                              )}
-                              {isSelected && (
-                                <span className="absolute -right-0.5 top-0.5 flex h-3.5 w-3.5 items-center justify-center rounded-full bg-emerald-400 text-[#07090e] shadow-sm ring-1 ring-[#0b0e15]">
-                                  <Check className="h-2.5 w-2.5 stroke-[3]" />
-                                </span>
-                              )}
-                            </div>
-                            <div
-                              className={`flex h-[19px] items-center justify-center font-mono text-[11.5px] font-semibold ${wpaColorClass(
-                                item.wpa
-                              )}`}
-                            >
-                              {formatWPA(item.wpa)}
-                            </div>
-                            <div className="flex h-[18px] items-center justify-center font-mono text-[11px] text-zinc-200">
-                              {item.pick_rate.toFixed(1)}
-                            </div>
-                            <div className="flex h-[16px] items-center justify-center font-mono text-[10px] text-zinc-500">
-                              {item.games.toLocaleString()}
-                            </div>
-                          </>
-                        );
-
-                        return isInteractive ? (
-                          <button
-                            key={item.item_id}
-                            type="button"
-                            aria-pressed={isSelected}
-                            onClick={() => onToggleItem?.(slot.slot_index, item.item_id)}
-                            onMouseEnter={(e) =>
-                              handleMouseEnter(e, item, slot.slot_label)
-                            }
-                            onMouseLeave={handleMouseLeave}
-                            className={cellClassName}
-                          >
-                            {innerContent}
-                          </button>
-                        ) : (
-                          <div
-                            key={item.item_id}
-                            onMouseEnter={(e) =>
-                              handleMouseEnter(e, item, slot.slot_label)
-                            }
-                            onMouseLeave={handleMouseLeave}
-                            className={cellClassName}
-                          >
-                            {innerContent}
-                          </div>
-                        );
-                      })}
-                    </div>
-                  </div>
-                );
-              })}
+              {orderedSlots.map((slot) => (
+                <ItemSlotStrip
+                  key={slot.slot_index}
+                  slot={slot}
+                  sortBy={sortBy}
+                  selectedItemId={selectedItems?.[slot.slot_index]}
+                  onToggleItem={onToggleItem}
+                  onHover={handleMouseEnter}
+                  onLeave={handleMouseLeave}
+                />
+              ))}
             </div>
           )}
         </div>

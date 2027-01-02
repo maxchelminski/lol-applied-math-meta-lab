@@ -161,7 +161,8 @@ def compute_spectral_topology(
     games_map, wr_map, role_map, flex_roles = _participant_maps(participants_df)
     anchor_idx = max(range(len(all_champs)), key=lambda i: games_map.get(int(all_champs[i]), 0))
     x_axis, y_axis, labels = _compute_embedding(raw_vals, anchor_idx, k_neighbors)
-    team_fit_map = compute_synergy_team_fit(synergy_df)
+    syn_mat = synergy_df.attrs.get("role_spread_matrix")
+    team_fit_map = compute_synergy_team_fit(synergy_df, synergy_role_matrix=syn_mat if isinstance(syn_mat, dict) else None)
 
     # Label clusters with plain anchor names (ordered along axis 1)
     cluster_members: dict[int, list[tuple[int, float, int]]] = {}

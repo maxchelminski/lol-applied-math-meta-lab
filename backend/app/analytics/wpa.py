@@ -13,6 +13,7 @@ from __future__ import annotations
 import logging
 import math
 import zlib
+from dataclasses import dataclass
 from typing import Any, Literal
 
 import numpy as np
@@ -218,37 +219,31 @@ def _filter_starter_items(sdf: pd.DataFrame) -> pd.DataFrame:
     return sdf[item_ids.isin(keep_ids)]
 
 
-def _aggregate_single_slot(
-    sdf: pd.DataFrame,
+@dataclass(frozen=True)
+class _SlotFormatOpts:
+    effective_min_games: int
+    min_pick_share: float
+    max_items_per_slot: int
+    eb_prior: float
+
+
+def _format_slot_from_grouped(
+    grouped: pd.DataFrame,
     slot_idx: int,
-    effective_min_games: int,
-    min_pick_share: float,
-    max_items_per_slot: int,
-    eb_prior: float,
+    slot_total: int,
+    slot_mean_wpa: float,
+    opts: _SlotFormatOpts,
 ) -> dict[str, Any] | None:
-    if slot_idx == 0 and not sdf.empty:
-        sdf = _filter_starter_items(sdf)
-    if sdf.empty:
-        return None
-    slot_total = len(sdf)
-    slot_mean_wpa = float(sdf["wpa"].mean())
-    grouped = sdf.groupby("item_id", as_index=False).agg(
-        games=("wpa", "count"),
-        wpa_mean=("wpa", "mean"),
-        wpa_std=("wpa", "std"),
-        initial_wp_mean=("wp_before", "mean"),
-        wins=("win", "sum"),
-    )
+    grouped = grouped.copy()
     grouped["pick_rate"] = grouped["games"] / max(1, slot_total)
     grouped["wpa_centered"] = grouped["wpa_mean"] - slot_mean_wpa
-    relevant = grouped[(grouped["games"] >= effective_min_games) & (grouped["pick_rate"] >= min_pick_share)].copy()
+    relevant = grouped[(grouped["games"] >= opts.effective_min_games) & (grouped["pick_rate"] >= opts.min_pick_share)].copy()
     if relevant.empty:
         return None
-
-    relevant["wpa_shrunk"] = (relevant["games"] / (relevant["games"] + eb_prior)) * relevant["wpa_centered"]
+    relevant["wpa_shrunk"] = (relevant["games"] / (relevant["games"] + opts.eb_prior)) * relevant["wpa_centered"]
     relevant["wpa_std"] = relevant["wpa_std"].fillna(0.30)
     relevant["ci95"] = 1.96 * relevant["wpa_std"] / np.sqrt(relevant["games"].clip(lower=1))
-    relevant = relevant.sort_values("games", ascending=False).head(max_items_per_slot)
+    relevant = relevant.sort_values("games", ascending=False).head(opts.max_items_per_slot)
 
     items_list: list[dict[str, Any]] = []
     for _, r in relevant.iterrows():
@@ -272,6 +267,90 @@ def _aggregate_single_slot(
         "total_games": int(slot_total),
         "items": items_list,
     }
+
+
+def _aggregate_single_slot(
+    sdf: pd.DataFrame,
+    slot_idx: int,
+    effective_min_games: int,
+    min_pick_share: float,
+    max_items_per_slot: int,
+    eb_prior: float,
+) -> dict[str, Any] | None:
+    if slot_idx == 0 and not sdf.empty:
+        sdf = _filter_starter_items(sdf)
+    if sdf.empty:
+        return None
+    grouped = sdf.groupby("item_id", as_index=False).agg(
+        games=("wpa", "count"),
+        wpa_mean=("wpa", "mean"),
+        wpa_std=("wpa", "std"),
+        initial_wp_mean=("wp_before", "mean"),
+        wins=("win", "sum"),
+    )
+    return _format_slot_from_grouped(
+        grouped,
+        slot_idx,
+        len(sdf),
+        float(sdf["wpa"].mean()),
+        _SlotFormatOpts(effective_min_games, min_pick_share, max_items_per_slot, eb_prior),
+    )
+
+
+def aggregate_item_slots_from_summary(
+    summary_df: pd.DataFrame,
+    *,
+    context: str = "all",
+    min_games: int = 20,
+    min_pick_share: float = 0.015,
+    max_items_per_slot: int = 16,
+    eb_prior: float = 120.0,
+) -> list[dict[str, Any]]:
+    """Aggregate SQL item slot summary rows without downloading raw item events."""
+    if summary_df.empty:
+        return []
+    df = summary_df
+    if context in ("ahead", "behind") and "game_state_context" in df.columns:
+        df = df[df["game_state_context"] == context]
+    if df.empty:
+        return []
+    rows_out: list[dict[str, Any]] = []
+    for slot_idx in sorted(SLOT_LABELS):
+        sdf = df[df["slot_index"] == slot_idx]
+        if slot_idx == 0 and not sdf.empty:
+            sdf = _filter_starter_items(sdf)
+        if sdf.empty:
+            continue
+        games_f = sdf["games"].astype(float)
+        work = sdf.assign(
+            _wpa_w=sdf["wpa_mean"].astype(float) * games_f,
+            _wp_w=sdf["initial_wp_mean"].astype(float) * games_f,
+            _var_w=(sdf["wpa_std"].fillna(0.30).astype(float) ** 2) * games_f,
+        )
+        grouped = work.groupby("item_id", as_index=False).agg(
+            games=("games", "sum"),
+            wins=("wins", "sum"),
+            _wpa_w=("_wpa_w", "sum"),
+            _wp_w=("_wp_w", "sum"),
+            _var_w=("_var_w", "sum"),
+        )
+        g_sum = grouped["games"].astype(float).clip(lower=1.0)
+        grouped["wpa_mean"] = grouped["_wpa_w"] / g_sum
+        grouped["initial_wp_mean"] = grouped["_wp_w"] / g_sum
+        grouped["wpa_std"] = np.sqrt(np.maximum(grouped["_var_w"] / g_sum, 1e-6))
+        slot_total = int(grouped["games"].sum())
+        slot_mean_wpa = float(grouped["_wpa_w"].sum()) / max(1.0, float(slot_total))
+        eff_min = max(1, min_games if slot_idx <= 4 else max(5, min_games // 2))
+        row = _format_slot_from_grouped(
+            grouped,
+            slot_idx,
+            slot_total,
+            slot_mean_wpa,
+            _SlotFormatOpts(eff_min, min_pick_share, max_items_per_slot, eb_prior),
+        )
+        if row:
+            rows_out.append(row)
+    return rows_out
 
 
 def aggregate_item_slots(
@@ -525,6 +604,128 @@ def _build_stat_shard_grid(
         ]
         out.append({"label": label, "items": items})
     return out
+
+
+def _format_top_rune_counts(
+    counts: dict[int, tuple[int, float]],
+    kind: str,
+    base_wr: float,
+    total: int,
+    min_games: int,
+    eb_prior: float,
+) -> list[dict[str, Any]]:
+    threshold = max(3, min_games)
+    ranked = sorted(((rid, g, w) for rid, (g, w) in counts.items() if g >= threshold), key=lambda x: x[1], reverse=True)[:6]
+    out: list[dict[str, Any]] = []
+    for rid, g, w in ranked:
+        if kind == "tree":
+            name, icon_url = ddragon.get_tree_name(rid), ""
+        else:
+            meta = ddragon.get_keystone(rid) if kind == "keystone" else ddragon.get_rune(rid)
+            name, icon_url = str(meta["name"]), str(meta.get("icon_url", ""))
+        wpa_val = (g / (g + eb_prior)) * ((w / g) - base_wr)
+        out.append({
+            "id": rid,
+            "name": name,
+            "icon_url": icon_url,
+            "games": g,
+            "pick_rate": round((g / max(1, total)) * 100.0, 2),
+            "wpa": round(wpa_val * 100.0, 2),
+        })
+    return out
+
+
+def aggregate_rune_wpa_from_summary(
+    summary_df: pd.DataFrame,
+    total_games: int,
+    base_wr: float,
+    min_games: int = 15,
+    eb_prior: float = 100.0,
+) -> dict[str, Any]:
+    """Build full rune tree & shard stats from SQL-aggregated (slot_kind, parent_id, rune_id, games, wins)."""
+    if summary_df.empty or total_games <= 0:
+        return {"keystones": [], "secondary_trees": [], "primary_trees": [], "secondary_trees_grid": [], "stat_shard_grid": []}
+
+    by_kind: dict[str, dict[int, tuple[int, float]]] = {}
+    sec_by_tree: dict[int, dict[int, tuple[int, float]]] = {}
+    for _, r in summary_df.iterrows():
+        kind, pid, rid = str(r["slot_kind"]), int(r["parent_id"]), int(r["rune_id"])
+        g, w = int(r["games"]), float(r["wins"])
+        if kind == "secondary_rune":
+            bucket = sec_by_tree.setdefault(pid, {})
+            pg, pw = bucket.get(rid, (0, 0.0))
+            bucket[rid] = (pg + g, pw + w)
+        else:
+            bucket = by_kind.setdefault(kind, {})
+            pg, pw = bucket.get(rid, (0, 0.0))
+            bucket[rid] = (pg + g, pw + w)
+
+    min_sig_games = max(20, min_games)
+    ks_counts = by_kind.get("keystone_id", {})
+    prim_tree_counts: dict[int, tuple[int, float]] = {}
+    for kid, (g, w) in ks_counts.items():
+        tid = int(ddragon.get_keystone(kid).get("tree_id", 0))
+        if tid > 0:
+            pg, pw = prim_tree_counts.get(tid, (0, 0.0))
+            prim_tree_counts[tid] = (pg + g, pw + w)
+
+    slot_counts = [
+        ks_counts,
+        by_kind.get("primary_rune_1", {}),
+        by_kind.get("primary_rune_2", {}),
+        by_kind.get("primary_rune_3", {}),
+    ]
+    primary_trees: list[dict[str, Any]] = []
+    for tree in ddragon.rune_trees:
+        tid = int(tree["id"])
+        tg, tw = prim_tree_counts.get(tid, (0, 0.0))
+        tree_entry = _rune_stat_entry(tree, tg, tw, base_wr, total_games, min_sig_games, eb_prior)
+        parent_wr = (tw / tg) if tg >= 20 else base_wr
+        slots_out = [
+            [
+                _rune_stat_entry(rm, *slot_counts[idx].get(int(rm["id"]), (0, 0.0)), base_wr if idx == 0 else parent_wr, total_games, min_sig_games, eb_prior)
+                for rm in slot_runes
+            ]
+            for idx, slot_runes in enumerate(tree.get("slots", []))
+            if idx < len(slot_counts)
+        ]
+        primary_trees.append({**tree_entry, "slots": slots_out})
+
+    sec_tree_counts = by_kind.get("secondary_tree_id", {})
+    secondary_trees_grid: list[dict[str, Any]] = []
+    for tree in ddragon.rune_trees:
+        tid = int(tree["id"])
+        tg, tw = sec_tree_counts.get(tid, (0, 0.0))
+        tree_entry = _rune_stat_entry(tree, tg, tw, base_wr, total_games, min_sig_games, eb_prior)
+        parent_wr = (tw / tg) if tg >= 20 else base_wr
+        merged = sec_by_tree.get(tid, {})
+        minor_slots = [
+            [
+                _rune_stat_entry(rm, *merged.get(int(rm["id"]), (0, 0.0)), parent_wr, total_games, min_sig_games, eb_prior)
+                for rm in slot_runes
+            ]
+            for slot_runes in tree.get("slots", [])[1:]
+        ]
+        secondary_trees_grid.append({**tree_entry, "slots": minor_slots})
+
+    col_by_label = {"Offense": "stat_offense", "Flex": "stat_flex", "Defense": "stat_defense"}
+    stat_shard_grid = [
+        {
+            "label": str(row["label"]),
+            "items": [
+                _rune_stat_entry(rm, *by_kind.get(col_by_label[str(row["label"])], {}).get(int(rm["id"]), (0, 0.0)), base_wr, total_games, min_sig_games, eb_prior)
+                for rm in row["items"]
+            ],
+        }
+        for row in STAT_SHARD_GRID
+    ]
+    return {
+        "keystones": _format_top_rune_counts(ks_counts, "keystone", base_wr, total_games, min_games, eb_prior),
+        "secondary_trees": _format_top_rune_counts(sec_tree_counts, "tree", base_wr, total_games, min_games, eb_prior),
+        "primary_trees": primary_trees,
+        "secondary_trees_grid": secondary_trees_grid,
+        "stat_shard_grid": stat_shard_grid,
+    }
 
 
 def aggregate_rune_wpa(

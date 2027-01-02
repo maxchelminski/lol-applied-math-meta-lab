@@ -130,7 +130,7 @@ export function OfflaneCountersTable({
         <div>
           <h2 className="text-[15px] font-semibold text-white">Off-Lane Counters</h2>
           <p className="mt-0.5 text-xs text-zinc-500">
-            Cross-role matchups outside your lane (same lane excluded) · Click any champion for deep dive
+            Matchups outside your lane
           </p>
         </div>
         <div className="inline-flex rounded-lg bg-[#07090e] p-0.5 text-xs ring-1 ring-white/[0.08]">

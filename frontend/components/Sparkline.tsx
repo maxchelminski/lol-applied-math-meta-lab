@@ -11,7 +11,7 @@ export function Sparkline({
   width?: number;
   height?: number;
 }) {
-  if (!values || values.length < 2) {
+  if (values.length < 2) {
     return <span className="text-[11px] text-zinc-600">—</span>;
   }
 

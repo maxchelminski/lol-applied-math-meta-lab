@@ -30,7 +30,7 @@ async function proxy(
       body,
       redirect: "manual",
       cache: "no-store",
-      signal: AbortSignal.timeout(45_000),
+      signal: AbortSignal.timeout(60_000),
     });
 
     const resHeaders = new Headers();

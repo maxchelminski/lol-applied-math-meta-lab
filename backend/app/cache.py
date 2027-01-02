@@ -10,9 +10,25 @@ import threading
 import time
 from collections import OrderedDict
 from collections.abc import Callable
-from typing import Any
+from typing import TYPE_CHECKING, Any, TypedDict
 
 from app.config import get_settings
+
+if TYPE_CHECKING:
+    import pandas as pd
+
+
+class PairBundle(TypedDict):
+    parts_summary: pd.DataFrame
+    total_matches: int
+    pair_all: pd.DataFrame
+    scaling_summary: pd.DataFrame
+    mastery_summary: pd.DataFrame
+    synergy_df: pd.DataFrame
+    counters_all: pd.DataFrame
+    role_spread_matrix: dict[tuple[str, str], float]
+    blind_details: dict[int, dict[str, Any]]
+    topo: dict[str, Any]
 
 logger = logging.getLogger(__name__)
 
@@ -192,7 +208,7 @@ def _trigger_swr_refresh(
     threading.Thread(target=_refresh, daemon=True).start()
 
 
-pair_bundle_cache: TTLCache[dict[str, Any]] = TTLCache(max_size=64, ttl_seconds=1800.0)
+pair_bundle_cache: TTLCache[PairBundle] = TTLCache(max_size=64, ttl_seconds=1800.0)
 meta_cache: TTLCache[dict[str, Any]] = TTLCache(max_size=64, ttl_seconds=1800.0)
 metadata_cache: TTLCache[dict[str, Any]] = TTLCache(max_size=4, ttl_seconds=900.0)
 champion_detail_cache: TTLCache[dict[str, Any]] = TTLCache(max_size=128, ttl_seconds=1800.0)

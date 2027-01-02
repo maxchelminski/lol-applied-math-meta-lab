@@ -7,6 +7,7 @@ from dataclasses import replace
 from typing import Annotated, Any
 
 import numpy as np
+import pandas as pd
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel
 
@@ -20,12 +21,18 @@ from app.analytics.interactions import (
     format_champion_pairs,
     format_offlane_counters_by_role,
 )
-from app.analytics.mastery import compute_all_mastery_deltas_from_summary, compute_mastery_curve
+from app.analytics.mastery import compute_all_mastery_deltas_from_summary, compute_mastery_curve_from_summary
 from app.analytics.scaling import compute_all_scaling_archetypes, compute_scaling_curve_from_aggs
 from app.analytics.spectral import compute_spectral_topology, recommend_draft_picks
-from app.analytics.wpa import aggregate_item_slots, aggregate_item_slots_conditioned, aggregate_rune_wpa
+from app.analytics.wpa import (
+    aggregate_item_slots,
+    aggregate_item_slots_conditioned,
+    aggregate_item_slots_from_summary,
+    aggregate_rune_wpa_from_summary,
+)
 from app.api.auth import require_auth
 from app.cache import (
+    PairBundle,
     champion_detail_cache,
     champion_items_cache,
     get_with_gcs_swr,
@@ -35,7 +42,7 @@ from app.cache import (
     pair_bundle_cache,
 )
 from app.ddragon import ddragon
-from app.storage.repository import TIER_ORDER, QueryFilters, get_repository
+from app.storage.repository import TIER_ORDER, AnalyticsRepository, QueryFilters, get_repository
 
 router = APIRouter(prefix="/api/v1", tags=["analytics"], dependencies=[Depends(require_auth)])
 
@@ -73,16 +80,16 @@ def _is_default_filters(f: QueryFilters) -> bool:
     return _cache_key(f) == ("", "", "ALL", "all", "ALL")
 
 
-def _filter_by_role(df: Any, role_filter: str) -> Any:
+def _filter_by_role(df: pd.DataFrame, role_filter: str) -> pd.DataFrame:
     if role_filter == "ALL" or df.empty or "role" not in df.columns:
         return df
     return df[df["role"].str.upper() == role_filter]
 
 
-def _get_pair_bundle(repo: Any, f: QueryFilters) -> dict[str, Any]:
+def _get_pair_bundle(repo: AnalyticsRepository, f: QueryFilters) -> PairBundle:
     key = _cache_key(f, ignore_role=True)
 
-    def _compute() -> dict[str, Any]:
+    def _compute() -> PairBundle:
         f_all = replace(f, role="ALL")
         with ThreadPoolExecutor(max_workers=5) as pool:
             f_parts = pool.submit(repo.fetch_participant_summary, f_all)
@@ -139,20 +146,25 @@ def _normalize_context(context: str | None) -> str:
     return ctx if ctx in ("all", "ahead", "behind") else "all"
 
 
-def _get_champion_items(repo: Any, champion_id: int, f: QueryFilters, context: str) -> Any:
+def _get_champion_item_summary(repo: AnalyticsRepository, champion_id: int, f: QueryFilters) -> pd.DataFrame:
+    key = ("summary", champion_id, *_cache_key(f))
+    return champion_items_cache.get_or_compute(key, lambda: repo.fetch_item_slot_summary(f, champion_id))
+
+
+def _get_champion_items(repo: AnalyticsRepository, champion_id: int, f: QueryFilters, context: str) -> pd.DataFrame:
     ctx = _normalize_context(context)
-    base_key = (champion_id, *_cache_key(f))
+    base_key = ("raw", champion_id, *_cache_key(f))
     key = (*base_key, ctx)
     if ctx in ("ahead", "behind"):
         all_cached = champion_items_cache.get((*base_key, "all"))
-        if all_cached is not None and "game_state_context" in all_cached.columns:
+        if isinstance(all_cached, pd.DataFrame) and "game_state_context" in all_cached.columns:
             filtered = all_cached[all_cached["game_state_context"] == ctx]
             champion_items_cache.set(key, filtered)
             return filtered
     return champion_items_cache.get_or_compute(key, lambda: repo.fetch_item_events(f, champion_id=champion_id, context=ctx))
 
 
-def _build_role_distribution(parts_summary: Any, champion_id: int) -> list[dict[str, Any]]:
+def _build_role_distribution(parts_summary: pd.DataFrame, champion_id: int) -> list[dict[str, Any]]:
     role_df = parts_summary[parts_summary["champion_id"] == champion_id]
     if role_df.empty:
         return []
@@ -195,7 +207,7 @@ def filters_metadata() -> dict[str, Any]:
 
 
 def _primary_role_stats(
-    parts_all_summary: Any, parts_df: Any
+    parts_all_summary: pd.DataFrame, parts_df: pd.DataFrame
 ) -> tuple[dict[int, str], dict[int, int], dict[int, int]]:
     champ_total_games = {
         int(cid): int(g)
@@ -304,11 +316,24 @@ def champion_items_conditioned(
     selected: str | None = Query(None),
     min_games: int = Query(15, ge=1, le=500),
 ) -> dict[str, Any]:
+    repo = get_repository()
+    ctx = _normalize_context(context)
     parsed_selected = _parse_selected_items(selected)
-    items_champ = _get_champion_items(get_repository(), champion_id, f, context)
+    if not parsed_selected:
+        summary_df = _get_champion_item_summary(repo, champion_id, f)
+        slots = aggregate_item_slots_from_summary(summary_df, context=ctx, min_games=min_games, min_pick_share=0.025)
+        cond_matches = max((int(s["total_games"]) for s in slots), default=0)
+        return {
+            "champion_id": champion_id,
+            "context": context,
+            "selected": {},
+            "conditioned_matches": cond_matches,
+            "item_slots": slots,
+        }
+    items_champ = _get_champion_items(repo, champion_id, f, ctx)
     slots, conditioned_matches = aggregate_item_slots_conditioned(
         items_champ,
-        selected=parsed_selected or None,
+        selected=parsed_selected,
         min_games=min_games,
         min_pick_share=0.025,
     )
@@ -321,36 +346,54 @@ def champion_items_conditioned(
     }
 
 
+def _champion_headline_stats(
+    parts_summary: pd.DataFrame, champion_id: int, role_filter: str
+) -> tuple[int, float, float, float, str]:
+    denom_df = _filter_by_role(parts_summary, role_filter)
+    champ_rows = denom_df[denom_df["champion_id"] == champion_id]
+    if champ_rows.empty:
+        raise HTTPException(status_code=404, detail="No data found for champion with current filters")
+    games_f = champ_rows["games"].astype(float)
+    n_games = int(games_f.sum())
+    wins = float(champ_rows["wins"].sum())
+    wr = wins / max(1, n_games)
+    kw = float((champ_rows["kills"].astype(float) * games_f).sum())
+    dw = float((champ_rows["deaths"].astype(float) * games_f).sum())
+    aw = float((champ_rows["assists"].astype(float) * games_f).sum())
+    kda = round((kw + aw) / max(float(max(1, n_games)), dw), 2)
+    divisor = 10.0 if role_filter == "ALL" else 2.0
+    pick_rate = round(n_games / max(1.0, float(denom_df["games"].sum()) / divisor) * 100.0, 2)
+    top_role_row = champ_rows.sort_values("games", ascending=False).iloc[0]
+    return n_games, wr, pick_rate, kda, str(top_role_row["role"])
+
+
 def _compute_champion_detail(champion_id: int, f: QueryFilters, ctx: str, min_games: int) -> dict[str, Any]:
     repo = get_repository()
     with ThreadPoolExecutor(max_workers=6) as pool:
         f_bundle = pool.submit(_get_pair_bundle, repo, f)
-        f_parts = pool.submit(repo.fetch_participants, f, champion_id)
-        f_items = pool.submit(_get_champion_items, repo, champion_id, f, ctx)
+        f_runes = pool.submit(repo.fetch_rune_summary, f, champion_id)
+        f_items = pool.submit(_get_champion_item_summary, repo, champion_id, f)
         f_sc_min = pool.submit(repo.fetch_scaling_minute_agg, f, champion_id)
         f_sc_lvl = pool.submit(repo.fetch_scaling_level_agg, f, champion_id)
         f_dur = pool.submit(repo.fetch_match_duration_agg, f, champion_id)
         bundle = f_bundle.result()
-        parts_champ = f_parts.result()
-        items_champ = f_items.result()
+        rune_summary = f_runes.result()
+        item_summary = f_items.result()
         min_agg, lvl_agg, dur_agg = f_sc_min.result(), f_sc_lvl.result(), f_dur.result()
 
     parts_summary = bundle["parts_summary"]
-    if parts_summary.empty or parts_champ.empty:
+    if parts_summary.empty:
         raise HTTPException(status_code=404, detail="No data found for champion with current filters")
 
     role_filter = (f.role or "ALL").upper()
+    n_games, wr, pick_rate, kda, primary_role = _champion_headline_stats(parts_summary, champion_id, role_filter)
     bd = _resolve_blind_for_role(bundle["blind_details"], champion_id, role_filter)
     node: dict[str, Any] = next((n for n in bundle["topo"].get("nodes", []) if n["champion_id"] == champion_id), {})
     best_synergies, _ = format_champion_pairs(bundle["synergy_df"], champion_id, limit=8)
     best_vs, worst_vs = format_champion_pairs(bundle["counters_all"], champion_id, limit=8, same_role_only=True)
 
     scaling = compute_scaling_curve_from_aggs(min_agg, lvl_agg, dur_agg)
-    mastery = compute_mastery_curve(parts_champ)
-    n_games = int(len(parts_champ))
-    denom_df = _filter_by_role(parts_summary, role_filter)
-    divisor = 10.0 if role_filter == "ALL" else 2.0
-    primary_role = str(parts_champ["role"].mode().iloc[0])
+    mastery = compute_mastery_curve_from_summary(_filter_by_role(bundle["mastery_summary"], role_filter), champion_id)
     effective_role = role_filter if role_filter != "ALL" else primary_role.upper()
 
     return {
@@ -358,13 +401,9 @@ def _compute_champion_detail(champion_id: int, f: QueryFilters, ctx: str, min_ga
             **ddragon.get_champion(champion_id),
             "role": primary_role,
             "games": n_games,
-            "win_rate": round(float(parts_champ["win"].astype(float).mean()) * 100.0, 2),
-            "pick_rate": round(n_games / max(1.0, float(denom_df["games"].sum()) / divisor) * 100.0, 2),
-            "kda": round(
-                (float(parts_champ["kills"].mean()) + float(parts_champ["assists"].mean()))
-                / max(1.0, float(parts_champ["deaths"].mean())),
-                2,
-            ),
+            "win_rate": round(wr * 100.0, 2),
+            "pick_rate": pick_rate,
+            "kda": kda,
             "blindability": bd["blindability"],
             "counter_risk_pct": bd["counter_risk_pct"],
             "true_spread_pct": bd["true_spread_pct"],
@@ -377,8 +416,8 @@ def _compute_champion_detail(champion_id: int, f: QueryFilters, ctx: str, min_ga
         },
         "role_distribution": _build_role_distribution(parts_summary, champion_id),
         "context": ctx,
-        "item_slots": aggregate_item_slots(items_champ, min_games=min_games, min_pick_share=0.025),
-        "runes": aggregate_rune_wpa(parts_champ, min_games=max(5, min_games // 2)),
+        "item_slots": aggregate_item_slots_from_summary(item_summary, context=ctx, min_games=min_games, min_pick_share=0.025),
+        "runes": aggregate_rune_wpa_from_summary(rune_summary, n_games, wr, min_games=max(5, min_games // 2)),
         "scaling": scaling,
         "mastery": mastery,
         "synergies": best_synergies,
@@ -400,7 +439,7 @@ def champion_detail(
     return champion_detail_cache.get_or_compute(dkey, lambda: _compute_champion_detail(champion_id, f, ctx, min_games))
 
 
-def _filter_pair_roles(df: Any, ra: str, rb: str) -> Any:
+def _filter_pair_roles(df: pd.DataFrame, ra: str, rb: str) -> pd.DataFrame:
     if ra != "ALL" and "role_a" in df.columns:
         df = df[df["role_a"].str.upper() == ra]
     if rb != "ALL" and "role_b" in df.columns:
@@ -419,7 +458,7 @@ def _format_pair_summary(games: int, wins: float, exp_wr: float, shrunk_delta: f
     }
 
 
-def _summarize_matchup_pair(bundle: dict[str, Any], champ_a: int, champ_b: int, ra: str, rb: str) -> dict[str, Any]:
+def _summarize_matchup_pair(bundle: PairBundle, champ_a: int, champ_b: int, ra: str, rb: str) -> dict[str, Any]:
     counters_all = bundle["counters_all"]
     row = _filter_pair_roles(
         counters_all[(counters_all["champ_a"] == champ_a) & (counters_all["champ_b"] == champ_b)], ra, rb

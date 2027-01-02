@@ -279,6 +279,38 @@ class AnalyticsRepository(ABC):
         cols = _CHAMP_ITEM_COLS if champion_id is not None else "*"
         return self._run_query(f"SELECT {cols} FROM {self._table('item_events_scored')} WHERE {where}", params)  # noqa: S608 - parameterized where + static CONTEXT_CLAUSES and column list
 
+    def fetch_item_slot_summary(self, filters: QueryFilters, champion_id: int) -> pd.DataFrame:
+        where, params = self._add_champ_filter(*self._where_clause(filters), "champion_id", champion_id)
+        sql = (
+            "SELECT game_state_context, slot_index, item_id, COUNT(*) AS games, "  # noqa: S608 - parameterized where clause
+            "AVG(wpa) AS wpa_mean, STDDEV_SAMP(wpa) AS wpa_std, "
+            f"AVG(wp_before) AS initial_wp_mean, SUM({self._win_col_expr}) AS wins "
+            f"FROM {self._table('item_events_scored')} WHERE {where} "
+            "GROUP BY game_state_context, slot_index, item_id"
+        )
+        return self._run_query(sql, params)
+
+    def fetch_rune_summary(self, filters: QueryFilters, champion_id: int) -> pd.DataFrame:
+        where, params = self._add_champ_filter(*self._where_clause(filters), "champion_id", champion_id)
+        sql = (
+            f"WITH base AS (SELECT {self._win_col_expr} AS w, "  # noqa: S608 - parameterized where clause + static column names
+            "keystone_id, primary_rune_1, primary_rune_2, primary_rune_3, "
+            "secondary_tree_id, secondary_rune_1, secondary_rune_2, "
+            "stat_offense, stat_flex, stat_defense "
+            f"FROM {self._table('participants')} WHERE {where}) "
+            "SELECT 'keystone_id' AS slot_kind, 0 AS parent_id, keystone_id AS rune_id, COUNT(*) AS games, SUM(w) AS wins FROM base WHERE keystone_id > 0 GROUP BY keystone_id "
+            "UNION ALL SELECT 'primary_rune_1', 0, primary_rune_1, COUNT(*), SUM(w) FROM base WHERE primary_rune_1 > 0 GROUP BY primary_rune_1 "
+            "UNION ALL SELECT 'primary_rune_2', 0, primary_rune_2, COUNT(*), SUM(w) FROM base WHERE primary_rune_2 > 0 GROUP BY primary_rune_2 "
+            "UNION ALL SELECT 'primary_rune_3', 0, primary_rune_3, COUNT(*), SUM(w) FROM base WHERE primary_rune_3 > 0 GROUP BY primary_rune_3 "
+            "UNION ALL SELECT 'secondary_tree_id', 0, secondary_tree_id, COUNT(*), SUM(w) FROM base WHERE secondary_tree_id > 0 GROUP BY secondary_tree_id "
+            "UNION ALL SELECT 'secondary_rune', secondary_tree_id, secondary_rune_1, COUNT(*), SUM(w) FROM base WHERE secondary_rune_1 > 0 GROUP BY secondary_tree_id, secondary_rune_1 "
+            "UNION ALL SELECT 'secondary_rune', secondary_tree_id, secondary_rune_2, COUNT(*), SUM(w) FROM base WHERE secondary_rune_2 > 0 GROUP BY secondary_tree_id, secondary_rune_2 "
+            "UNION ALL SELECT 'stat_offense', 0, stat_offense, COUNT(*), SUM(w) FROM base WHERE stat_offense > 0 GROUP BY stat_offense "
+            "UNION ALL SELECT 'stat_flex', 0, stat_flex, COUNT(*), SUM(w) FROM base WHERE stat_flex > 0 GROUP BY stat_flex "
+            "UNION ALL SELECT 'stat_defense', 0, stat_defense, COUNT(*), SUM(w) FROM base WHERE stat_defense > 0 GROUP BY stat_defense"
+        )
+        return self._run_query(sql, params)
+
     def fetch_scaling_minutes(self, filters: QueryFilters, champion_id: int | None = None) -> pd.DataFrame:
         where, params = self._add_champ_filter(*self._where_clause(filters), "champion_id", champion_id)
         cols = _CHAMP_SCALING_COLS if champion_id is not None else "*"

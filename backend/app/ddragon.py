@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from typing import Any
 
@@ -239,6 +240,53 @@ class DDragonClient:
     def _item_icon(self, item_id: int) -> str:
         return f"https://ddragon.leagueoflegends.com/cdn/{self.version}/img/item/{item_id}.png"
 
+    @staticmethod
+    def _classify_item_slot(iid: int, entry: dict[str, Any]) -> str:
+        gold = int(entry.get("gold", {}).get("total", 0))
+        tags = entry.get("tags", [])
+        into_ids = entry.get("into") or []
+        is_ornn_base = bool(into_ids) and all(int(x) >= 7000 for x in into_ids if str(x).isdigit())
+        if "Boots" in tags and gold >= 900:
+            return "boots"
+        is_starter = (
+            300 <= gold <= 500
+            and "Consumable" not in tags
+            and iid not in EXCLUDED_STARTER_IDS
+            and ("Lane" in tags or "Jungle" in tags or iid in (1054, 1055, 1056, 3865))
+        )
+        if is_starter:
+            return "starting"
+        if iid == 3041 or (gold >= 2000 and (not into_ids or is_ornn_base)):
+            return "completed"
+        return "component"
+
+    def _parse_champions(self, champ_data: dict[str, Any]) -> None:
+        parsed = {
+            int(entry["key"]): {
+                "id": int(entry["key"]),
+                "key": entry["id"],
+                "name": entry["name"],
+                "title": entry.get("title", ""),
+            }
+            for entry in champ_data.values()
+        }
+        if parsed:
+            self.champions = parsed
+
+    def _parse_items(self, item_data: dict[str, Any]) -> None:
+        parsed_items: dict[int, dict[str, Any]] = dict(FALLBACK_ITEMS)
+        for raw_id, entry in item_data.items():
+            if not str(raw_id).isdigit():
+                continue
+            iid = int(raw_id)
+            parsed_items[iid] = {
+                "id": iid,
+                "name": entry.get("name", f"Item {iid}"),
+                "gold": int(entry.get("gold", {}).get("total", 0)),
+                "slot_type": self._classify_item_slot(iid, entry),
+            }
+        self.items = parsed_items
+
     async def refresh(self) -> None:
         if self._loaded_remote:
             return
@@ -249,60 +297,17 @@ class DDragonClient:
                 versions = versions_resp.json()
                 if versions:
                     self.version = versions[0]
-
-                champ_resp = await client.get(
-                    f"https://ddragon.leagueoflegends.com/cdn/{self.version}/data/en_US/champion.json"
+                base = f"https://ddragon.leagueoflegends.com/cdn/{self.version}/data/en_US"
+                champ_resp, item_resp, runes_resp = await asyncio.gather(
+                    client.get(f"{base}/champion.json"),
+                    client.get(f"{base}/item.json"),
+                    client.get(f"{base}/runesReforged.json"),
                 )
-                champ_resp.raise_for_status()
-                champ_data = champ_resp.json().get("data", {})
-                parsed_champs: dict[int, dict[str, Any]] = {}
-                for _, entry in champ_data.items():
-                    cid = int(entry["key"])
-                    parsed_champs[cid] = {
-                        "id": cid,
-                        "key": entry["id"],
-                        "name": entry["name"],
-                        "title": entry.get("title", ""),
-                    }
-                if parsed_champs:
-                    self.champions = parsed_champs
-
-                item_resp = await client.get(
-                    f"https://ddragon.leagueoflegends.com/cdn/{self.version}/data/en_US/item.json"
-                )
-                item_resp.raise_for_status()
-                item_data = item_resp.json().get("data", {})
-                parsed_items: dict[int, dict[str, Any]] = dict(FALLBACK_ITEMS)
-                for raw_id, entry in item_data.items():
-                    try:
-                        iid = int(raw_id)
-                    except ValueError:
-                        continue
-                    gold = int(entry.get("gold", {}).get("total", 0))
-                    tags = entry.get("tags", [])
-                    into_ids = entry.get("into") or []
-                    is_ornn_base = bool(into_ids) and all(int(x) >= 7000 for x in into_ids if str(x).isdigit())
-                    if "Boots" in tags and gold >= 900:
-                        slot_type = "boots"
-                    elif (
-                        300 <= gold <= 500
-                        and "Consumable" not in tags
-                        and iid not in EXCLUDED_STARTER_IDS
-                        and ("Lane" in tags or "Jungle" in tags or iid in (1054, 1055, 1056, 3865))
-                    ):
-                        slot_type = "starting"
-                    elif iid == 3041 or (gold >= 2000 and (not into_ids or is_ornn_base)):
-                        slot_type = "completed"
-                    else:
-                        slot_type = "component"
-                    parsed_items[iid] = {
-                        "id": iid,
-                        "name": entry.get("name", f"Item {iid}"),
-                        "gold": gold,
-                        "slot_type": slot_type,
-                    }
-                self.items = parsed_items
-                await self._load_runes(client)
+                for resp in (champ_resp, item_resp, runes_resp):
+                    resp.raise_for_status()
+                self._parse_champions(champ_resp.json().get("data", {}))
+                self._parse_items(item_resp.json().get("data", {}))
+                self._parse_runes(runes_resp.json())
                 self._loaded_remote = True
                 logger.info(
                     "Loaded Data Dragon %s (%d champs, %d items, %d runes)",
@@ -314,16 +319,12 @@ class DDragonClient:
         except (httpx.HTTPError, ValueError, KeyError) as exc:
             logger.warning("Data Dragon refresh failed (%s); using fallback metadata %s", exc, self.version)
 
-    async def _load_runes(self, client: httpx.AsyncClient) -> None:
-        runes_resp = await client.get(
-            f"https://ddragon.leagueoflegends.com/cdn/{self.version}/data/en_US/runesReforged.json"
-        )
-        runes_resp.raise_for_status()
+    def _parse_runes(self, raw_trees: list[dict[str, Any]]) -> None:
         parsed_trees: dict[int, str] = dict(FALLBACK_TREES)
         parsed_keystones: dict[int, dict[str, Any]] = dict(FALLBACK_KEYSTONES)
         parsed_runes: dict[int, dict[str, Any]] = dict(FALLBACK_KEYSTONES)
         parsed_tree_list: list[dict[str, Any]] = []
-        for tree in runes_resp.json():
+        for tree in raw_trees:
             tree_id = int(tree["id"])
             tree_name = str(tree["name"])
             tree_icon = str(tree.get("icon", ""))

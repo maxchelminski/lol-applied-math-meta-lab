@@ -483,6 +483,17 @@ def test_mastery_cache_persistence_and_ttl(tmp_path: object) -> None:
     assert p1[107] == 42_000
     assert p1.get(999, 0) == 0  # unplayed champion distinguishes from uncached None
 
+    # Verify compressed BLOB storage AND transparent reading of legacy uncompressed JSON text rows
+    raw_row = reloaded._conn.execute("SELECT payload FROM player_mastery WHERE puuid = 'p1'").fetchone()
+    assert raw_row is not None and isinstance(raw_row[0], bytes)
+    reloaded._conn.execute(
+        "INSERT OR REPLACE INTO player_mastery (puuid, fetched_at, payload) VALUES (?, ?, ?)",
+        ("legacy_p", int(time.time()), '{"107": 77777}'),
+    )
+    reloaded._conn.commit()
+    legacy = reloaded.get("legacy_p")
+    assert legacy == {107: 77777}
+
     # Force expiry and verify prune_expired cleans both RAM and SQLite
     assert reloaded._conn is not None
     reloaded._conn.execute("UPDATE player_mastery SET fetched_at = ? WHERE puuid = 'p2'", (int(time.time()) - 100,))
@@ -614,3 +625,52 @@ def test_gcs_swr_serves_stale_snapshot_immediately_and_refreshes_once(monkeypatc
     assert compute_calls == 1
     assert local_cache.get("k") == fresh_payload
     assert written == [("meta_test.json", fresh_payload)]
+
+
+def test_summary_aggregators_match_raw_functions() -> None:
+    from app.analytics.mastery import compute_mastery_curve_from_summary
+    from app.analytics.wpa import (
+        aggregate_item_slots_from_summary,
+        aggregate_rune_wpa,
+        aggregate_rune_wpa_from_summary,
+    )
+
+    repo = get_repository()
+    f = QueryFilters()
+    cid = 266
+
+    # 1. Item slots summary vs raw item events (all & ahead)
+    raw_items = repo.fetch_item_events(f, champion_id=cid)
+    sum_items = repo.fetch_item_slot_summary(f, champion_id=cid)
+    slots_raw = aggregate_item_slots(raw_items, min_games=10)
+    slots_sum = aggregate_item_slots_from_summary(sum_items, context="all", min_games=10)
+    assert [s["slot_index"] for s in slots_raw] == [s["slot_index"] for s in slots_sum]
+    for sr, ss in zip(slots_raw, slots_sum, strict=True):
+        assert sr["total_games"] == ss["total_games"]
+        assert [i["item_id"] for i in sr["items"]] == [i["item_id"] for i in ss["items"]]
+        for ir, isum in zip(sr["items"], ss["items"], strict=True):
+            assert ir["games"] == isum["games"]
+            assert abs(ir["wpa"] - isum["wpa"]) <= 0.02
+            assert abs(ir["initial_wp"] - isum["initial_wp"]) <= 0.02
+            assert abs(ir["win_rate"] - isum["win_rate"]) <= 0.02
+
+    ahead_raw = aggregate_item_slots(raw_items[raw_items["game_state_context"] == "ahead"], min_games=10)
+    ahead_sum = aggregate_item_slots_from_summary(sum_items, context="ahead", min_games=10)
+    assert [s["slot_index"] for s in ahead_raw] == [s["slot_index"] for s in ahead_sum]
+
+    # 2. Rune summary vs raw participants
+    raw_parts = repo.fetch_participants(f, champion_id=cid)
+    sum_runes = repo.fetch_rune_summary(f, champion_id=cid)
+    runes_raw = aggregate_rune_wpa(raw_parts)
+    total_g = len(raw_parts)
+    base_wr = float(raw_parts["win"].astype(float).mean())
+    runes_sum = aggregate_rune_wpa_from_summary(sum_runes, total_g, base_wr)
+    assert runes_raw["keystones"] == runes_sum["keystones"]
+    assert runes_raw["primary_trees"] == runes_sum["primary_trees"]
+    assert runes_raw["secondary_trees_grid"] == runes_sum["secondary_trees_grid"]
+    assert runes_raw["stat_shard_grid"] == runes_sum["stat_shard_grid"]
+
+    # 3. Mastery summary vs raw participants
+    mc_raw = compute_mastery_curve(raw_parts)
+    mc_sum = compute_mastery_curve_from_summary(repo.fetch_mastery_summary(f), cid)
+    assert mc_raw == mc_sum

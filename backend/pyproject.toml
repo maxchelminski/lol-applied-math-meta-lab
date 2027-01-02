@@ -3,14 +3,14 @@ target-version = "py313"
 line-length = 120
 
 [tool.ruff.lint]
-select = ["E", "F", "I", "UP", "B", "SIM", "C90", "PLR", "BLE", "TRY", "ANN", "S"]
+select = ["E", "F", "I", "UP", "B", "SIM", "C90", "PLR", "BLE", "TRY", "ANN", "S", "PGH004", "RUF100"]
 ignore = ["E501", "TRY003", "ANN401", "PLR2004"]
 
 [tool.ruff.lint.mccabe]
-max-complexity = 12
+max-complexity = 10
 
 [tool.ruff.lint.pylint]
-max-branches = 12
+max-branches = 10
 max-args = 7
 max-statements = 50
 

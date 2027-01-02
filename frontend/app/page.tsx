@@ -80,7 +80,7 @@ function MetaEmptyOrErrorRow({
     return (
       <tr>
         <td colSpan={10} className="py-20 text-center text-zinc-500 text-sm">
-          Computing regularized meta metrics…
+          Loading champions…
         </td>
       </tr>
     );
@@ -259,7 +259,7 @@ export default function MetaPage() {
               <span className="font-mono tabular-nums text-zinc-300">
                 {totalMatches.toLocaleString()}
               </span>{" "}
-              ranked matches · Odds-ratio normalized deltas &amp; noise-corrected blindability
+              ranked matches
             </p>
           </div>
 

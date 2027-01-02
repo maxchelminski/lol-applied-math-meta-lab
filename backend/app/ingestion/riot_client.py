@@ -7,6 +7,7 @@ import json
 import logging
 import sqlite3
 import time
+import zlib
 from collections import OrderedDict
 from pathlib import Path
 from typing import Any
@@ -75,7 +76,7 @@ class MasteryCache:
         self,
         db_path: Path | None = None,
         *,
-        ttl_sec: int = 7 * 86_400,
+        ttl_sec: int = 4 * 86_400,
         max_mem_entries: int = 512,
     ) -> None:
         self.ttl_sec = ttl_sec
@@ -122,9 +123,10 @@ class MasteryCache:
         ).fetchone()
         if row is None:
             return None
-        fetched_at_db, payload = int(row[0]), str(row[1])
+        fetched_at_db, raw_payload = int(row[0]), row[1]
         if now - fetched_at_db > self.ttl_sec:
             return None
+        payload = zlib.decompress(raw_payload).decode("utf-8") if isinstance(raw_payload, (bytes, bytearray)) else str(raw_payload)
         raw = json.loads(payload)
         parsed = {int(k): int(v) for k, v in raw.items()}
         self._remember(puuid, fetched_at_db, parsed)
@@ -134,7 +136,10 @@ class MasteryCache:
         now = int(time.time())
         self._remember(puuid, now, mastery_map)
         if self._conn is not None:
-            payload = json.dumps({str(k): v for k, v in mastery_map.items()}, separators=(",", ":"))
+            payload = zlib.compress(
+                json.dumps({str(k): v for k, v in mastery_map.items()}, separators=(",", ":")).encode("utf-8"),
+                level=1,
+            )
             self._conn.execute(
                 "INSERT INTO player_mastery (puuid, fetched_at, payload) VALUES (?, ?, ?) "
                 "ON CONFLICT(puuid) DO UPDATE SET fetched_at = excluded.fetched_at, payload = excluded.payload",
@@ -151,6 +156,8 @@ class MasteryCache:
             return len(expired_mem)
         cur = self._conn.execute("DELETE FROM player_mastery WHERE fetched_at < ?", (cutoff,))
         self._conn.commit()
+        if cur.rowcount:
+            self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
         return max(len(expired_mem), int(cur.rowcount or 0))
 
     def close(self) -> None:
@@ -180,8 +187,8 @@ class RiotAPIClient:
 
     def _limiter(self, host_key: str) -> TokenBucket:
         if host_key not in self._limiters:
-            # Conservative rate for Personal API Key: ~96 req / 2 min per routing cluster
-            self._limiters[host_key] = TokenBucket(rate_per_sec=0.78, capacity=15.0)
+            # 3 burst + 120 * 0.79 = 97.8 req / 120s (< Riot's 100/120s rolling cap)
+            self._limiters[host_key] = TokenBucket(rate_per_sec=0.79, capacity=3.0)
         return self._limiters[host_key]
 
     async def close(self) -> None:

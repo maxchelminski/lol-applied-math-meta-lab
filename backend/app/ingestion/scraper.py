@@ -431,7 +431,7 @@ async def _next_seeds(
 ) -> list[tuple[str, str]]:
     seeds: list[tuple[str, str]] = []
     if bfs_queue is not None and seen_puuids is not None:
-        if len(seen_puuids) > 50_000:
+        if len(seen_puuids) > 20_000:
             seen_puuids.clear()
         while bfs_queue and len(seeds) < seeds_target:
             puuid, tier = bfs_queue.popleft()
@@ -484,7 +484,7 @@ async def _enrich_match_mastery(
     return hits, newly_fetched
 
 
-async def _fetch_and_parse_match(  # noqa: PLR0913 - bounded per-match worker
+async def _fetch_and_parse_match(
     client: RiotAPIClient,
     region: str,
     mid: str,
@@ -664,7 +664,7 @@ def load_scraped_parquet_into_bigquery(
         _prune_uploaded_parquet(parquet_dir, uploaded)
 
 
-async def _run_scrape_cycle(  # noqa: PLR0913 - passes persistent client and BFS state
+async def _run_scrape_cycle(
     client: RiotAPIClient,
     args: argparse.Namespace,
     settings: Any,
@@ -733,7 +733,7 @@ async def main() -> None:
     await ddragon.refresh()
     regions = [r.strip() for r in args.regions.split(",") if r.strip()]
     existing = (
-        fetch_existing_bq_match_ids(settings.gcp_project_id, settings.bq_dataset, max(14, args.days + 7))
+        fetch_existing_bq_match_ids(settings.gcp_project_id, settings.bq_dataset, max(7, args.days + 3))
         if args.load_bigquery and settings.gcp_project_id and settings.bq_dataset
         else None
     )
@@ -749,7 +749,7 @@ async def main() -> None:
                 logger.info("=== Starting continuous scrape cycle #%d ===", cycle)
                 try:
                     await _run_scrape_cycle(client, args, settings, regions, existing, bfs_queues=bfs_queues, seen_puuids=seen_puuids)
-                except Exception:  # noqa: BLE001 - top-level daemon loop must recover from transient cycle errors
+                except Exception:
                     logger.exception("Scrape cycle #%d failed; will retry after sleep", cycle)
                 await asyncio.sleep(args.loop_sleep_sec)
         else:

@@ -62,6 +62,29 @@ function pickInitialRole(defaultRole: string, takenRoles: Set<string>): string {
   return DRAFT_ROLES.find((r) => !takenRoles.has(r.value))?.value ?? "";
 }
 
+const DRAFT_SIDE_STYLES = {
+  ally: {
+    border: "border-emerald-500/20",
+    dot: "bg-emerald-400",
+    title: "text-emerald-300",
+    label: "Blue Side · Allies",
+    empty: "No allies locked in yet.",
+    chipBorder: "border-emerald-400/25",
+    activeRole: "bg-emerald-500/20 ring-1 ring-emerald-400/40",
+    lockActive: "bg-emerald-500/20 text-emerald-200 ring-emerald-400/40 hover:bg-emerald-500/30 cursor-pointer",
+  },
+  enemy: {
+    border: "border-rose-500/20",
+    dot: "bg-rose-400",
+    title: "text-rose-300",
+    label: "Red Side · Enemies",
+    empty: "No enemies locked in yet.",
+    chipBorder: "border-rose-400/25",
+    activeRole: "bg-rose-500/20 ring-1 ring-rose-400/40",
+    lockActive: "bg-rose-500/20 text-rose-200 ring-rose-400/40 hover:bg-rose-500/30 cursor-pointer",
+  },
+} as const;
+
 function DraftSideBuilder({
   side,
   picks,
@@ -83,7 +106,7 @@ function DraftSideBuilder({
 }) {
   const [pendingChampId, setPendingChampId] = useState<number | undefined>(undefined);
   const [pendingRole, setPendingRole] = useState("");
-  const isAlly = side === "ally";
+  const st = DRAFT_SIDE_STYLES[side];
   const takenRoles = useMemo(() => new Set(picks.map((p) => p.role)), [picks]);
   const isFull = picks.length >= 5;
   const canLock = !isFull && pendingChampId !== undefined && pendingRole !== "";
@@ -93,17 +116,8 @@ function DraftSideBuilder({
     [champions]
   );
 
-  const borderCls = isAlly ? "border-emerald-500/20" : "border-rose-500/20";
-  const dotCls = isAlly ? "bg-emerald-400" : "bg-rose-400";
-  const titleCls = isAlly ? "text-emerald-300" : "text-rose-300";
-  const chipBorder = isAlly ? "border-emerald-400/25" : "border-rose-400/25";
-  const activeRoleCls = isAlly
-    ? "bg-emerald-500/20 ring-1 ring-emerald-400/40"
-    : "bg-rose-500/20 ring-1 ring-rose-400/40";
   const lockBtnCls = canLock
-    ? isAlly
-      ? "bg-emerald-500/20 text-emerald-200 ring-emerald-400/40 hover:bg-emerald-500/30 cursor-pointer"
-      : "bg-rose-500/20 text-rose-200 ring-rose-400/40 hover:bg-rose-500/30 cursor-pointer"
+    ? st.lockActive
     : "bg-white/[0.03] text-zinc-600 ring-white/[0.06] cursor-not-allowed";
 
   const handleSelectChamp = (cid: number) => {
@@ -113,19 +127,19 @@ function DraftSideBuilder({
   };
 
   const handleLock = () => {
-    if (!canLock || pendingChampId === undefined) return;
+    if (!canLock) return;
     onLockIn({ champion_id: pendingChampId, role: pendingRole });
     setPendingChampId(undefined);
     setPendingRole("");
   };
 
   return (
-    <div className={`rounded-xl bg-[#07090e] border ${borderCls} p-5 space-y-4`}>
+    <div className={`rounded-xl bg-[#07090e] border ${st.border} p-5 space-y-4`}>
       <div className="flex items-center justify-between">
         <div className="flex items-center gap-2">
-          <span className={`h-2 w-2 rounded-full ${dotCls}`} />
-          <span className={`text-xs font-semibold uppercase tracking-wider ${titleCls}`}>
-            {isAlly ? "Blue Side · Allies" : "Red Side · Enemies"} ({picks.length}/5)
+          <span className={`h-2 w-2 rounded-full ${st.dot}`} />
+          <span className={`text-xs font-semibold uppercase tracking-wider ${st.title}`}>
+            {st.label} ({picks.length}/5)
           </span>
         </div>
         {picks.length > 0 && (
@@ -168,7 +182,7 @@ function DraftSideBuilder({
                     taken || isFull
                       ? "opacity-25 cursor-not-allowed"
                       : active
-                      ? `${activeRoleCls} cursor-pointer`
+                      ? `${st.activeRole} cursor-pointer`
                       : "hover:bg-white/[0.04] cursor-pointer"
                   }`}
                 >
@@ -195,9 +209,7 @@ function DraftSideBuilder({
 
       <div className="flex flex-wrap gap-2 min-h-[42px]">
         {picks.length === 0 ? (
-          <span className="text-xs text-zinc-600 self-center">
-            {isAlly ? "No allies locked in yet." : "No enemies locked in yet."}
-          </span>
+          <span className="text-xs text-zinc-600 self-center">{st.empty}</span>
         ) : (
           picks.map((pick) => {
             const n = nodeById.get(pick.champion_id);
@@ -205,7 +217,7 @@ function DraftSideBuilder({
             return (
               <span
                 key={pick.champion_id}
-                className={`inline-flex items-center gap-2 rounded-lg bg-[#141824] border ${chipBorder} pl-1.5 pr-2 py-1 text-xs text-zinc-100`}
+                className={`inline-flex items-center gap-2 rounded-lg bg-[#141824] border ${st.chipBorder} pl-1.5 pr-2 py-1 text-xs text-zinc-100`}
               >
                 {n.icon_url ? (
                   <img
@@ -508,9 +520,297 @@ function ScoreMeter({
   );
 }
 
+function SpectralScatterCard({
+  title,
+  subtitle,
+  nodes,
+  chartKey,
+  xKey,
+  xName,
+  xDomain,
+  xTickFormatter,
+  yKey,
+  yName,
+  yDomain,
+  yTickFormatter,
+}: {
+  title: string;
+  subtitle: string;
+  nodes: SpectralResponse["nodes"];
+  chartKey: string;
+  xKey: "fiedler" | "games";
+  xName: string;
+  xDomain: [number | string | ((v: number) => number), number | string | ((v: number) => number)];
+  xTickFormatter?: (v: number) => string;
+  yKey: "dim3" | "centrality";
+  yName: string;
+  yDomain: [number | string | ((v: number) => number), number | string | ((v: number) => number)];
+  yTickFormatter?: (v: number) => string;
+}) {
+  return (
+    <section className="surface-card p-6">
+      <h2 className="text-[15px] font-semibold text-white">{title}</h2>
+      <p className="text-xs text-zinc-500 mt-0.5 mb-4">{subtitle}</p>
+      <div className="h-[400px] w-full">
+        <ResponsiveContainer width="100%" height={400}>
+          <ScatterChart margin={{ top: 18, right: 20, left: -8, bottom: 8 }}>
+            <CartesianGrid strokeDasharray="3 3" stroke="rgba(255,255,255,0.05)" />
+            <XAxis
+              type="number"
+              dataKey={xKey}
+              name={xName}
+              domain={xDomain}
+              stroke="#71717a"
+              fontSize={11}
+              tickFormatter={xTickFormatter}
+            />
+            <YAxis
+              type="number"
+              dataKey={yKey}
+              name={yName}
+              domain={yDomain}
+              stroke="#71717a"
+              fontSize={11}
+              tickFormatter={yTickFormatter}
+            />
+            <Tooltip
+              cursor={{ strokeDasharray: "3 3", stroke: "rgba(255,255,255,0.18)" }}
+              content={<SpectralScatterTooltip />}
+            />
+            <Scatter
+              data={nodes}
+              shape={(props: { cx?: number; cy?: number; payload?: SpectralResponse["nodes"][number] }) => (
+                <ChampionIconDot cx={props.cx} cy={props.cy} payload={props.payload} chartKey={chartKey} />
+              )}
+            />
+          </ScatterChart>
+        </ResponsiveContainer>
+      </div>
+    </section>
+  );
+}
+
+type SpectralTab = "draft" | "topology" | "clusters";
+
+function ClustersTabView({ clusters }: { clusters: SpectralResponse["clusters"] }) {
+  return (
+    <div className="space-y-4">
+      <p className="text-[13px] text-zinc-400">
+        Groups of champions that naturally pair well together in the selected date range.
+      </p>
+      <section className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-5">
+        {clusters.map((cl) => (
+          <div key={cl.cluster_id} className="surface-card p-6 space-y-4">
+            <div className="flex items-center justify-between gap-3">
+              <span className="flex items-center gap-2.5 text-[15px] font-semibold text-white">
+                <span
+                  className="w-2.5 h-2.5 rounded-full shrink-0"
+                  style={{ backgroundColor: CLUSTER_COLORS[cl.cluster_id % CLUSTER_COLORS.length] }}
+                />
+                {cl.name}
+              </span>
+              <span
+                className={`px-2 py-0.5 rounded-md text-xs font-mono tabular-nums font-semibold ring-1 ${
+                  cl.avg_wr > 50.05
+                    ? "text-emerald-300 bg-emerald-500/10 ring-emerald-500/20"
+                    : cl.avg_wr < 49.95
+                    ? "text-rose-300 bg-rose-500/10 ring-rose-500/20"
+                    : "text-zinc-300 bg-white/[0.04] ring-white/[0.08]"
+                }`}
+              >
+                {cl.avg_wr.toFixed(1)}% WR
+              </span>
+            </div>
+            <div className="flex flex-wrap gap-1.5">
+              {cl.champions.map((champName) => (
+                <span
+                  key={champName}
+                  className="px-2.5 py-1 rounded-lg bg-[#07090e] border border-white/[0.06] text-xs text-zinc-300"
+                >
+                  {champName}
+                </span>
+              ))}
+            </div>
+          </div>
+        ))}
+      </section>
+    </div>
+  );
+}
+
+function SpectralTabContent({
+  tab,
+  data,
+  allies,
+  enemies,
+  pickingSide,
+  setPickingSide,
+  targetRole,
+  setTargetRole,
+  recs,
+  recsLoading,
+  pickerChampions,
+  nodeById,
+  excludedIds,
+  onLockAlly,
+  onRemoveAlly,
+  onClearAllies,
+  onLockEnemy,
+  onRemoveEnemy,
+  onClearEnemies,
+}: {
+  tab: SpectralTab;
+  data: SpectralResponse;
+  allies: DraftPick[];
+  enemies: DraftPick[];
+  pickingSide: "ally" | "enemy";
+  setPickingSide: (s: "ally" | "enemy") => void;
+  targetRole: string;
+  setTargetRole: (r: string) => void;
+  recs: DraftRecommendation[];
+  recsLoading: boolean;
+  pickerChampions: DraftCandidateOption[];
+  nodeById: Map<number, SpectralResponse["nodes"][number]>;
+  excludedIds: number[];
+  onLockAlly: (pick: DraftPick) => void;
+  onRemoveAlly: (cid: number) => void;
+  onClearAllies: () => void;
+  onLockEnemy: (pick: DraftPick) => void;
+  onRemoveEnemy: (cid: number) => void;
+  onClearEnemies: () => void;
+}) {
+  switch (tab) {
+    case "draft":
+      return (
+        <section className="surface-card p-6 space-y-6">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-5 border-b border-white/[0.07]">
+            <div>
+              <h2 className="text-[16px] font-semibold text-white">5v5 Draft Board</h2>
+              <p className="text-xs text-zinc-500 mt-0.5">
+                Ranked by synergy, matchups, team fit, and blind safety.
+              </p>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <span className="text-[11px] font-medium uppercase tracking-wider text-zinc-500">Picking</span>
+              <div className="inline-flex rounded-lg bg-[#07090e] border border-white/[0.07] p-0.5 text-xs">
+                <button
+                  type="button"
+                  onClick={() => setPickingSide("ally")}
+                  className={`px-3 py-1.5 rounded-md font-medium transition-all cursor-pointer ${
+                    pickingSide === "ally"
+                      ? "bg-emerald-500/20 text-emerald-300 ring-1 ring-emerald-400/40"
+                      : "text-zinc-500 hover:text-zinc-200"
+                  }`}
+                >
+                  Blue
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPickingSide("enemy")}
+                  className={`px-3 py-1.5 rounded-md font-medium transition-all cursor-pointer ${
+                    pickingSide === "enemy"
+                      ? "bg-rose-500/20 text-rose-300 ring-1 ring-rose-400/40"
+                      : "text-zinc-500 hover:text-zinc-200"
+                  }`}
+                >
+                  Red
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
+            <DraftSideBuilder
+              side="ally"
+              picks={allies}
+              champions={pickerChampions}
+              nodeById={nodeById}
+              excludeIds={excludedIds}
+              onLockIn={onLockAlly}
+              onRemove={onRemoveAlly}
+              onClear={onClearAllies}
+            />
+            <DraftSideBuilder
+              side="enemy"
+              picks={enemies}
+              champions={pickerChampions}
+              nodeById={nodeById}
+              excludeIds={excludedIds}
+              onLockIn={onLockEnemy}
+              onRemove={onRemoveEnemy}
+              onClear={onClearEnemies}
+            />
+          </div>
+
+          <div className="space-y-3">
+            <RecommendationsHeader
+              isFirstPick={allies.length === 0 && enemies.length === 0}
+              pickingSide={pickingSide}
+              targetRole={targetRole}
+              onTargetRoleChange={setTargetRole}
+              loading={recsLoading}
+            />
+            <div
+              className={`grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 transition-opacity ${
+                recsLoading ? "opacity-50 pointer-events-none" : "opacity-100"
+              }`}
+            >
+              {recs.map((r) => (
+                <RecommendedPickCard
+                  key={r.champion_id}
+                  rec={r}
+                  pickingSide={pickingSide}
+                  disabled={(pickingSide === "ally" ? allies : enemies).length >= 5}
+                  onLockIn={pickingSide === "ally" ? onLockAlly : onLockEnemy}
+                />
+              ))}
+            </div>
+          </div>
+        </section>
+      );
+    case "topology":
+      return (
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+          <SpectralScatterCard
+            title="Synergy Map"
+            subtitle="Champions closer together tend to win more on the same team."
+            nodes={data.nodes}
+            chartKey="fiedler"
+            xKey="fiedler"
+            xName="Comp Style Axis 1"
+            xDomain={["dataMin - 0.06", "dataMax + 0.06"]}
+            xTickFormatter={(v) => v.toFixed(2)}
+            yKey="dim3"
+            yName="Comp Style Axis 2"
+            yDomain={["dataMin - 0.06", "dataMax + 0.06"]}
+            yTickFormatter={(v) => v.toFixed(2)}
+          />
+          <SpectralScatterCard
+            title="Team Fit vs Popularity"
+            subtitle="Higher score (0–100) means a champion works well alongside many different teammates."
+            nodes={data.nodes}
+            chartKey="flex"
+            xKey="games"
+            xName="Games"
+            xDomain={[(min) => Math.max(0, Math.floor(min - 80)), (max) => Math.ceil(max + 80)]}
+            yKey="centrality"
+            yName="Draft Flex"
+            yDomain={[(min) => Math.max(0, Math.floor(min - 6)), 104]}
+          />
+        </div>
+      );
+    case "clusters":
+      return <ClustersTabView clusters={data.clusters} />;
+    default: {
+      const _exhaustive: never = tab;
+      return _exhaustive;
+    }
+  }
+}
+
 export default function SpectralPage() {
   const { filters } = useFilters();
-  const [tab, setTab] = useState<"draft" | "topology" | "clusters">("draft");
+  const [tab, setTab] = useState<SpectralTab>("draft");
   const q = buildQuery({
     start_date: filters.startDate,
     end_date: filters.endDate,
@@ -633,7 +933,7 @@ export default function SpectralPage() {
               Draft Builder &amp; Team Comps
             </h1>
             <p className="text-[13px] text-zinc-400 mt-1">
-              See which champions work well together and get transparent pick suggestions for your draft
+              Pick suggestions &amp; team synergies
             </p>
           </div>
 
@@ -676,243 +976,31 @@ export default function SpectralPage() {
             </div>
           ) : (
             <div className="py-24 text-center text-zinc-500 text-sm">
-              Computing eigendecomposition…
+              Loading draft data…
             </div>
           )
-        ) : tab === "draft" ? (
-          <section className="surface-card p-6 space-y-6">
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-5 border-b border-white/[0.07]">
-              <div>
-                <h2 className="text-[16px] font-semibold text-white">
-                  5v5 Draft Board
-                </h2>
-                <p className="text-xs text-zinc-500 mt-0.5">
-                  Ranks picks purely by draft fit: ally synergy + role-aware matchups + comp alignment + pick-order blind safety (no base win-rate bias).
-                </p>
-              </div>
-              <div className="flex items-center gap-2 shrink-0">
-                <span className="text-[11px] font-medium uppercase tracking-wider text-zinc-500">
-                  Picking
-                </span>
-                <div className="inline-flex rounded-lg bg-[#07090e] border border-white/[0.07] p-0.5 text-xs">
-                  <button
-                    type="button"
-                    onClick={() => setPickingSide("ally")}
-                    className={`px-3 py-1.5 rounded-md font-medium transition-all cursor-pointer ${
-                      pickingSide === "ally"
-                        ? "bg-emerald-500/20 text-emerald-300 ring-1 ring-emerald-400/40"
-                        : "text-zinc-500 hover:text-zinc-200"
-                    }`}
-                  >
-                    Blue
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setPickingSide("enemy")}
-                    className={`px-3 py-1.5 rounded-md font-medium transition-all cursor-pointer ${
-                      pickingSide === "enemy"
-                        ? "bg-rose-500/20 text-rose-300 ring-1 ring-rose-400/40"
-                        : "text-zinc-500 hover:text-zinc-200"
-                    }`}
-                  >
-                    Red
-                  </button>
-                </div>
-              </div>
-            </div>
-
-            <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
-              <DraftSideBuilder
-                side="ally"
-                picks={allies}
-                champions={pickerChampions}
-                nodeById={nodeById}
-                excludeIds={excludedIds}
-                onLockIn={(pick) => lockInPick(pick, setAllies)}
-                onRemove={(cid) => setAllies((prev) => prev.filter((p) => p.champion_id !== cid))}
-                onClear={() => setAllies([])}
-              />
-              <DraftSideBuilder
-                side="enemy"
-                picks={enemies}
-                champions={pickerChampions}
-                nodeById={nodeById}
-                excludeIds={excludedIds}
-                onLockIn={(pick) => lockInPick(pick, setEnemies)}
-                onRemove={(cid) => setEnemies((prev) => prev.filter((p) => p.champion_id !== cid))}
-                onClear={() => setEnemies([])}
-              />
-            </div>
-
-            {/* Ranked Candidate Cards */}
-            <div className="space-y-3">
-              <RecommendationsHeader
-                isFirstPick={allies.length === 0 && enemies.length === 0}
-                pickingSide={pickingSide}
-                targetRole={targetRole}
-                onTargetRoleChange={setTargetRole}
-                loading={recsLoading}
-              />
-              <div
-                className={`grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 transition-opacity ${
-                  recsLoading ? "opacity-50 pointer-events-none" : "opacity-100"
-                }`}
-              >
-                {recs.map((r) => (
-                  <RecommendedPickCard
-                    key={r.champion_id}
-                    rec={r}
-                    pickingSide={pickingSide}
-                    disabled={(pickingSide === "ally" ? allies : enemies).length >= 5}
-                    onLockIn={(pick) =>
-                      pickingSide === "ally"
-                        ? lockInPick(pick, setAllies)
-                        : lockInPick(pick, setEnemies)
-                    }
-                  />
-                ))}
-              </div>
-            </div>
-          </section>
-        ) : tab === "topology" ? (
-          <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-            <section className="surface-card p-6">
-              <h2 className="text-[15px] font-semibold text-white">
-                Synergy Map
-              </h2>
-              <p className="text-xs text-zinc-500 mt-0.5 mb-4">
-                Champions closer together tend to win more when picked on the same team.
-              </p>
-              <div className="h-[400px] w-full">
-                <ResponsiveContainer width="100%" height={400}>
-                  <ScatterChart margin={{ top: 18, right: 20, left: -8, bottom: 8 }}>
-                    <CartesianGrid strokeDasharray="3 3" stroke="rgba(255,255,255,0.05)" />
-                    <XAxis
-                      type="number"
-                      dataKey="fiedler"
-                      name="Comp Style Axis 1"
-                      domain={["dataMin - 0.06", "dataMax + 0.06"]}
-                      stroke="#71717a"
-                      fontSize={11}
-                      tickFormatter={(v: number) => v.toFixed(2)}
-                    />
-                    <YAxis
-                      type="number"
-                      dataKey="dim3"
-                      name="Comp Style Axis 2"
-                      domain={["dataMin - 0.06", "dataMax + 0.06"]}
-                      stroke="#71717a"
-                      fontSize={11}
-                      tickFormatter={(v: number) => v.toFixed(2)}
-                    />
-                    <Tooltip
-                      cursor={{ strokeDasharray: "3 3", stroke: "rgba(255,255,255,0.18)" }}
-                      content={<SpectralScatterTooltip />}
-                    />
-                    <Scatter
-                      data={data.nodes}
-                      shape={(props: { cx?: number; cy?: number; payload?: SpectralResponse["nodes"][number] }) => (
-                        <ChampionIconDot cx={props.cx} cy={props.cy} payload={props.payload} chartKey="fiedler" />
-                      )}
-                    />
-                  </ScatterChart>
-                </ResponsiveContainer>
-              </div>
-            </section>
-
-            <section className="surface-card p-6">
-              <h2 className="text-[15px] font-semibold text-white">
-                Team Fit vs Popularity
-              </h2>
-              <p className="text-xs text-zinc-500 mt-0.5 mb-4">
-                Higher score (0–100) means a champion works well alongside many different teammates.
-              </p>
-              <div className="h-[400px] w-full">
-                <ResponsiveContainer width="100%" height={400}>
-                  <ScatterChart margin={{ top: 18, right: 20, left: -8, bottom: 8 }}>
-                    <CartesianGrid strokeDasharray="3 3" stroke="rgba(255,255,255,0.05)" />
-                    <XAxis
-                      type="number"
-                      dataKey="games"
-                      name="Games"
-                      domain={[
-                        (min: number) => Math.max(0, Math.floor(min - 80)),
-                        (max: number) => Math.ceil(max + 80),
-                      ]}
-                      stroke="#71717a"
-                      fontSize={11}
-                    />
-                    <YAxis
-                      type="number"
-                      dataKey="centrality"
-                      name="Draft Flex"
-                      domain={[
-                        (min: number) => Math.max(0, Math.floor(min - 6)),
-                        104,
-                      ]}
-                      stroke="#71717a"
-                      fontSize={11}
-                    />
-                    <Tooltip
-                      cursor={{ strokeDasharray: "3 3", stroke: "rgba(255,255,255,0.18)" }}
-                      content={<SpectralScatterTooltip />}
-                    />
-                    <Scatter
-                      data={data.nodes}
-                      shape={(props: { cx?: number; cy?: number; payload?: SpectralResponse["nodes"][number] }) => (
-                        <ChampionIconDot cx={props.cx} cy={props.cy} payload={props.payload} chartKey="flex" />
-                      )}
-                    />
-                  </ScatterChart>
-                </ResponsiveContainer>
-              </div>
-            </section>
-          </div>
         ) : (
-          <div className="space-y-4">
-            <p className="text-[13px] text-zinc-400">
-              Groups of champions that naturally pair well together in the selected date range.
-            </p>
-            <section className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-5">
-              {data.clusters.map((cl) => (
-                <div key={cl.cluster_id} className="surface-card p-6 space-y-4">
-                  <div className="flex items-center justify-between gap-3">
-                    <span className="flex items-center gap-2.5 text-[15px] font-semibold text-white">
-                      <span
-                        className="w-2.5 h-2.5 rounded-full shrink-0"
-                        style={{
-                          backgroundColor:
-                            CLUSTER_COLORS[cl.cluster_id % CLUSTER_COLORS.length],
-                        }}
-                      />
-                      {cl.name}
-                    </span>
-                    <span
-                      className={`px-2 py-0.5 rounded-md text-xs font-mono tabular-nums font-semibold ring-1 ${
-                        cl.avg_wr > 50.05
-                          ? "text-emerald-300 bg-emerald-500/10 ring-emerald-500/20"
-                          : cl.avg_wr < 49.95
-                          ? "text-rose-300 bg-rose-500/10 ring-rose-500/20"
-                          : "text-zinc-300 bg-white/[0.04] ring-white/[0.08]"
-                      }`}
-                    >
-                      {cl.avg_wr.toFixed(1)}% WR
-                    </span>
-                  </div>
-                  <div className="flex flex-wrap gap-1.5">
-                    {cl.champions.map((champName) => (
-                      <span
-                        key={champName}
-                        className="px-2.5 py-1 rounded-lg bg-[#07090e] border border-white/[0.06] text-xs text-zinc-300"
-                      >
-                        {champName}
-                      </span>
-                    ))}
-                  </div>
-                </div>
-              ))}
-            </section>
-          </div>
+          <SpectralTabContent
+            tab={tab}
+            data={data}
+            allies={allies}
+            enemies={enemies}
+            pickingSide={pickingSide}
+            setPickingSide={setPickingSide}
+            targetRole={targetRole}
+            setTargetRole={setTargetRole}
+            recs={recs}
+            recsLoading={recsLoading}
+            pickerChampions={pickerChampions}
+            nodeById={nodeById}
+            excludedIds={excludedIds}
+            onLockAlly={(pick) => lockInPick(pick, setAllies)}
+            onRemoveAlly={(cid) => setAllies((prev) => prev.filter((p) => p.champion_id !== cid))}
+            onClearAllies={() => setAllies([])}
+            onLockEnemy={(pick) => lockInPick(pick, setEnemies)}
+            onRemoveEnemy={(cid) => setEnemies((prev) => prev.filter((p) => p.champion_id !== cid))}
+            onClearEnemies={() => setEnemies([])}
+          />
         )}
       </main>
     </div>
