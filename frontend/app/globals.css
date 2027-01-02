@@ -88,3 +88,37 @@ body {
 .lol-scroll::-webkit-scrollbar-thumb:hover {
   background: rgba(255, 255, 255, 0.26);
 }
+
+/* Instant tactile pressed state (<100ms feedback) */
+button:not(:disabled) {
+  transition-property: transform, background-color, border-color, color, opacity, box-shadow;
+  transition-duration: 90ms;
+}
+
+button:not(:disabled):active {
+  transform: scale(0.975);
+}
+
+@keyframes topbar-slide {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(260%);
+  }
+}
+
+.topbar-indeterminate {
+  animation: topbar-slide 1.15s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  button:not(:disabled):active {
+    transform: none;
+  }
+  .topbar-indeterminate {
+    animation: none;
+    transform: translateX(0);
+    width: 100%;
+  }
+}

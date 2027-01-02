@@ -1,12 +1,21 @@
 "use client";
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import { ArrowUpDown, Loader2, Search } from "lucide-react";
 import { FilterBar } from "@/components/FilterBar";
 import { RoleIcon } from "@/components/RoleIcon";
+import { MetaTableSkeletonRows } from "@/components/Skeletons";
 import { Sparkline } from "@/components/Sparkline";
-import { apiFetch, AsyncState, buildQuery, ChampionMetaRow, readSessionCache } from "@/lib/api";
+import {
+  apiFetch,
+  AsyncState,
+  buildQuery,
+  cancelPrefetch,
+  ChampionMetaRow,
+  readSessionCache,
+  schedulePrefetch,
+} from "@/lib/api";
 import { useFilters } from "@/lib/filters";
 import { formatBlindPickTier, formatRole, formatScalingLabel, formatTeamFitTier } from "@/lib/labels";
 
@@ -77,13 +86,7 @@ function MetaEmptyOrErrorRow({
   onReset: () => void;
 }) {
   if (!hasRows && loading) {
-    return (
-      <tr>
-        <td colSpan={10} className="py-20 text-center text-zinc-500 text-sm">
-          Loading champions…
-        </td>
-      </tr>
-    );
+    return <MetaTableSkeletonRows count={12} />;
   }
   if (loadError !== null && !hasRows) {
     return (
@@ -137,7 +140,6 @@ export default function MetaPage() {
     state: { status: "loading" },
   });
   const [retryTick, setRetryTick] = useState(0);
-  const prefetchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [search, setSearch] = useState("");
   const [minLanePct, setMinLanePct] = useState("2");
   const [minGames, setMinGames] = useState("100");
@@ -145,25 +147,7 @@ export default function MetaPage() {
   const [sortKey, setSortKey] = useState<SortKey>("win_rate");
   const [sortDir, setSortDir] = useState<"asc" | "desc">("desc");
 
-  useEffect(() => {
-    return () => {
-      if (prefetchTimerRef.current !== null) clearTimeout(prefetchTimerRef.current);
-    };
-  }, []);
-
-  const schedulePrefetch = (cid: number) => {
-    if (prefetchTimerRef.current !== null) clearTimeout(prefetchTimerRef.current);
-    prefetchTimerRef.current = setTimeout(() => {
-      void apiFetch(`/api/v1/champions/${cid}${q}`).catch(() => {});
-    }, 180);
-  };
-
-  const cancelPrefetch = () => {
-    if (prefetchTimerRef.current !== null) {
-      clearTimeout(prefetchTimerRef.current);
-      prefetchTimerRef.current = null;
-    }
-  };
+  useEffect(() => cancelPrefetch, []);
 
   useEffect(() => {
     let active = true;
@@ -358,14 +342,19 @@ export default function MetaPage() {
                     <td className="px-4 py-3">
                       <Link
                         href={`/champions/${c.champion_id}`}
-                        onMouseEnter={() => schedulePrefetch(c.champion_id)}
+                        onMouseEnter={() => schedulePrefetch(`/api/v1/champions/${c.champion_id}${q}`, 100)}
                         onMouseLeave={cancelPrefetch}
+                        onTouchStart={() => schedulePrefetch(`/api/v1/champions/${c.champion_id}${q}`, 0)}
                         className="flex items-center gap-3 min-w-[165px]"
                       >
                         {c.icon_url ? (
                           <img
                             src={c.icon_url}
                             alt={c.name}
+                            width={36}
+                            height={36}
+                            loading="lazy"
+                            decoding="async"
                             className="w-9 h-9 rounded-lg ring-1 ring-white/10 bg-[#141824] object-cover shrink-0"
                           />
                         ) : (

@@ -215,20 +215,68 @@ export interface DraftRecommendation {
 }
 
 const CLIENT_CACHE_TTL_MS = 120_000;
-const SESSION_CACHE_TTL_MS = 900_000;
+const PERSIST_CACHE_TTL_MS = 86_400_000; // 24h for instant reopen SWR
+const PERSIST_CACHE_MAX = 24;
 const CLIENT_CACHE_MAX = 100;
-const SESSION_PREFIX = "lml_cache:";
+const PERSIST_PREFIX = "lml_swr:";
 const getCache = new Map<string, { expiresAt: number; data: unknown }>();
 const inFlightGets = new Map<string, Promise<unknown>>();
+const pendingListeners = new Set<(count: number) => void>();
+let pendingForegroundCount = 0;
+
+function notifyPending(delta: number): void {
+  pendingForegroundCount = Math.max(0, pendingForegroundCount + delta);
+  for (const listener of pendingListeners) listener(pendingForegroundCount);
+}
+
+export function subscribePendingFetches(listener: (count: number) => void): () => void {
+  pendingListeners.add(listener);
+  listener(pendingForegroundCount);
+  return () => {
+    pendingListeners.delete(listener);
+  };
+}
+
+function isPersistablePath(path: string): boolean {
+  return (
+    path.startsWith("/api/v1/meta") ||
+    path.startsWith("/api/v1/champions/") ||
+    path.startsWith("/api/v1/matchups/") ||
+    path.startsWith("/api/v1/spectral") ||
+    path === "/api/v1/filters/metadata"
+  ) && !path.includes("/items?");
+}
+
+function prunePersistedCache(): void {
+  if (typeof window === "undefined") return;
+  const entries: { key: string; ts: number }[] = [];
+  for (let i = 0; i < window.localStorage.length; i += 1) {
+    const key = window.localStorage.key(i);
+    if (!key?.startsWith(PERSIST_PREFIX)) continue;
+    try {
+      const parsed = JSON.parse(window.localStorage.getItem(key) ?? "{}") as { ts?: number };
+      entries.push({ key, ts: typeof parsed.ts === "number" ? parsed.ts : 0 });
+    } catch {
+      window.localStorage.removeItem(key);
+    }
+  }
+  if (entries.length <= PERSIST_CACHE_MAX) return;
+  entries.sort((a, b) => a.ts - b.ts);
+  for (const item of entries.slice(0, entries.length - PERSIST_CACHE_MAX)) {
+    window.localStorage.removeItem(item.key);
+  }
+}
 
 export function readSessionCache<T>(path: string): T | null {
+  const mem = readClientCache<T>(path);
+  if (mem.hit) return mem.value;
   if (typeof window === "undefined") return null;
   try {
-    const raw = window.sessionStorage.getItem(`${SESSION_PREFIX}${path}`);
+    const raw = window.localStorage.getItem(`${PERSIST_PREFIX}${path}`);
     if (!raw) return null;
     const parsed = JSON.parse(raw) as { ts?: number; data?: unknown };
-    if (typeof parsed.ts !== "number" || Date.now() - parsed.ts > SESSION_CACHE_TTL_MS) {
-      window.sessionStorage.removeItem(`${SESSION_PREFIX}${path}`);
+    if (typeof parsed.ts !== "number" || Date.now() - parsed.ts > PERSIST_CACHE_TTL_MS) {
+      window.localStorage.removeItem(`${PERSIST_PREFIX}${path}`);
       return null;
     }
     return parsed.data as T;
@@ -237,13 +285,28 @@ export function readSessionCache<T>(path: string): T | null {
   }
 }
 
-function writeSessionCache(path: string, data: unknown): void {
-  if (typeof window === "undefined") return;
-  if (!path.startsWith("/api/v1/meta") && path !== "/api/v1/filters/metadata") return;
+function writePersistedCache(path: string, data: unknown): void {
+  if (typeof window === "undefined" || !isPersistablePath(path)) return;
   try {
-    window.sessionStorage.setItem(`${SESSION_PREFIX}${path}`, JSON.stringify({ ts: Date.now(), data }));
+    window.localStorage.setItem(`${PERSIST_PREFIX}${path}`, JSON.stringify({ ts: Date.now(), data }));
+    prunePersistedCache();
   } catch {
     // Ignore storage quota / privacy mode errors
+  }
+}
+
+export function clearClientCaches(): void {
+  getCache.clear();
+  if (typeof window === "undefined") return;
+  try {
+    const keys: string[] = [];
+    for (let i = 0; i < window.localStorage.length; i += 1) {
+      const key = window.localStorage.key(i);
+      if (key?.startsWith(PERSIST_PREFIX)) keys.push(key);
+    }
+    for (const key of keys) window.localStorage.removeItem(key);
+  } catch {
+    // Ignore storage errors
   }
 }
 
@@ -266,30 +329,41 @@ function writeClientCache(key: string, data: unknown): void {
     const oldest = getCache.keys().next().value;
     if (oldest !== undefined) getCache.delete(oldest);
   }
-  writeSessionCache(key, data);
+  writePersistedCache(key, data);
 }
 
-async function rawFetchJson<T>(path: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(path, {
-    credentials: "include",
-    headers: { "Content-Type": "application/json", ...(init?.headers || {}) },
-    ...init,
-  });
-  if (res.status === 401 && typeof window !== "undefined" && !path.startsWith("/api/auth/")) {
-    window.location.href = "/login";
-    throw new Error("Unauthorized");
+async function rawFetchJson<T>(path: string, init?: RequestInit, trackProgress = true): Promise<T> {
+  if (trackProgress) notifyPending(1);
+  try {
+    const res = await fetch(path, {
+      credentials: "include",
+      headers: { "Content-Type": "application/json", ...(init?.headers || {}) },
+      ...init,
+    });
+    if (res.status === 401 && typeof window !== "undefined" && !path.startsWith("/api/auth/")) {
+      clearClientCaches();
+      window.location.href = "/login";
+      throw new Error("Unauthorized");
+    }
+    if (!res.ok) {
+      const text = await res.text().catch(() => "");
+      throw new Error(text || `HTTP ${res.status}`);
+    }
+    return (await res.json()) as T;
+  } finally {
+    if (trackProgress) notifyPending(-1);
   }
-  if (!res.ok) {
-    const text = await res.text().catch(() => "");
-    throw new Error(text || `HTTP ${res.status}`);
-  }
-  return res.json() as Promise<T>;
 }
 
-export async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
+export async function apiFetch<T>(
+  path: string,
+  init?: RequestInit,
+  opts?: { background?: boolean }
+): Promise<T> {
   const isCacheableGet =
     path.startsWith("/api/v1/") && (!init || !init.method || init.method.toUpperCase() === "GET");
-  if (!isCacheableGet) return rawFetchJson<T>(path, init);
+  const track = !(opts?.background ?? false);
+  if (!isCacheableGet) return rawFetchJson<T>(path, init, track);
 
   const cached = readClientCache<T>(path);
   if (cached.hit) return cached.value;
@@ -297,7 +371,7 @@ export async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> 
   const existing = inFlightGets.get(path);
   if (existing) return existing as Promise<T>;
 
-  const promise = rawFetchJson<T>(path, init)
+  const promise = rawFetchJson<T>(path, init, track)
     .then((data) => {
       writeClientCache(path, data);
       return data;
@@ -307,6 +381,27 @@ export async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> 
     });
   inFlightGets.set(path, promise);
   return promise;
+}
+
+let hoverPrefetchTimer: ReturnType<typeof setTimeout> | null = null;
+
+export function schedulePrefetch(path: string, delayMs = 100): void {
+  if (hoverPrefetchTimer !== null) clearTimeout(hoverPrefetchTimer);
+  if (delayMs <= 0) {
+    void apiFetch(path, undefined, { background: true }).catch(() => {});
+    return;
+  }
+  hoverPrefetchTimer = setTimeout(() => {
+    hoverPrefetchTimer = null;
+    void apiFetch(path, undefined, { background: true }).catch(() => {});
+  }, delayMs);
+}
+
+export function cancelPrefetch(): void {
+  if (hoverPrefetchTimer !== null) {
+    clearTimeout(hoverPrefetchTimer);
+    hoverPrefetchTimer = null;
+  }
 }
 
 export function buildQuery(params: Record<string, string | number | undefined>): string {

@@ -1,6 +1,8 @@
 import type { Metadata } from "next";
 import { Inter, JetBrains_Mono } from "next/font/google";
 import "./globals.css";
+import { CommandPalette } from "@/components/CommandPalette";
+import { TopProgressBar } from "@/components/TopProgressBar";
 import { FilterProvider } from "@/lib/filters";
 
 const inter = Inter({
@@ -28,7 +30,11 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
       className={`dark ${inter.variable} ${jetbrainsMono.variable}`}
     >
       <body className="min-h-screen bg-[#07090e] font-sans text-zinc-100 antialiased selection:bg-emerald-500/25 selection:text-emerald-200">
-        <FilterProvider>{children}</FilterProvider>
+        <FilterProvider>
+          <TopProgressBar />
+          <CommandPalette />
+          {children}
+        </FilterProvider>
       </body>
     </html>
   );

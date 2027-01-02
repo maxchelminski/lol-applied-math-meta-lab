@@ -2,10 +2,11 @@
 
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
-import { LayoutGrid, LogOut, Network, Swords } from "lucide-react";
+import { LayoutGrid, LogOut, Network, Search, Swords } from "lucide-react";
 import { useFilters } from "@/lib/filters";
-import { apiFetch } from "@/lib/api";
+import { apiFetch, buildQuery, cancelPrefetch, clearClientCaches, schedulePrefetch } from "@/lib/api";
 import { BrandIcon } from "@/components/BrandIcon";
+import { openCommandPalette } from "@/components/CommandPalette";
 import { DateRangePicker } from "@/components/DateRangePicker";
 import { RankSelector } from "@/components/RankSelector";
 import { RoleIcon } from "@/components/RoleIcon";
@@ -39,18 +40,30 @@ export function FilterBar({ showRole = true }: FilterBarProps) {
   const { filters, minDate, maxDate, setFilters } = useFilters();
 
   const handleLogout = async () => {
+    clearClientCaches();
     await apiFetch("/api/auth/logout", { method: "POST" }).catch(() => {});
     router.push("/login");
   };
+
+  const sharedQuery = buildQuery({
+    start_date: filters.startDate,
+    end_date: filters.endDate,
+    tier: filters.tier,
+    region: filters.region,
+  });
 
   const navTab = (
     href: string,
     label: string,
     Icon: React.ComponentType<{ className?: string }>,
-    active: boolean
+    active: boolean,
+    prefetchPath?: string
   ) => (
     <Link
       href={href}
+      onMouseEnter={prefetchPath ? () => schedulePrefetch(prefetchPath, 100) : undefined}
+      onMouseLeave={prefetchPath ? cancelPrefetch : undefined}
+      onTouchStart={prefetchPath ? () => schedulePrefetch(prefetchPath, 0) : undefined}
       className={`inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-[13px] font-medium transition-all ${
         active
           ? "bg-white/[0.1] text-white shadow-sm ring-1 ring-white/[0.12]"
@@ -79,31 +92,54 @@ export function FilterBar({ showRole = true }: FilterBarProps) {
               "/",
               "Champions",
               LayoutGrid,
-              pathname === "/" || pathname.startsWith("/champions")
+              pathname === "/" || pathname.startsWith("/champions"),
+              `/api/v1/meta${buildQuery({
+                start_date: filters.startDate,
+                end_date: filters.endDate,
+                tier: filters.tier,
+                region: filters.region,
+                role: filters.role,
+              })}`
             )}
             {navTab(
               "/matchups/54/24",
               "Matchups",
               Swords,
-              pathname.startsWith("/matchups")
+              pathname.startsWith("/matchups"),
+              `/api/v1/matchups/54/24${sharedQuery}`
             )}
             {navTab(
               "/spectral",
               "Spectral & Draft",
               Network,
-              pathname.startsWith("/spectral")
+              pathname.startsWith("/spectral"),
+              `/api/v1/spectral${sharedQuery}`
             )}
           </nav>
 
-          <button
-            type="button"
-            onClick={handleLogout}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-white/[0.02] px-3 py-1.5 text-xs font-medium text-zinc-400 ring-1 ring-white/[0.07] transition-all hover:bg-white/[0.06] hover:text-zinc-100 cursor-pointer"
-            title="Sign out"
-          >
-            <LogOut className="h-3.5 w-3.5" />
-            <span className="hidden sm:inline">Sign out</span>
-          </button>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={openCommandPalette}
+              title="Quick jump (Ctrl+K / ⌘K)"
+              className="inline-flex items-center gap-2 rounded-lg bg-white/[0.03] px-2.5 py-1.5 text-xs text-zinc-400 ring-1 ring-white/[0.08] transition-all hover:bg-white/[0.07] hover:text-zinc-100 cursor-pointer"
+            >
+              <Search className="h-3.5 w-3.5" />
+              <span className="hidden sm:inline">Jump…</span>
+              <kbd className="rounded bg-white/[0.07] px-1.5 py-0.5 font-mono text-[10px] text-zinc-300">
+                Ctrl K
+              </kbd>
+            </button>
+            <button
+              type="button"
+              onClick={handleLogout}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-white/[0.02] px-3 py-1.5 text-xs font-medium text-zinc-400 ring-1 ring-white/[0.07] transition-all hover:bg-white/[0.06] hover:text-zinc-100 cursor-pointer"
+              title="Sign out"
+            >
+              <LogOut className="h-3.5 w-3.5" />
+              <span className="hidden sm:inline">Sign out</span>
+            </button>
+          </div>
         </div>
 
         {/* Mobile navigation */}

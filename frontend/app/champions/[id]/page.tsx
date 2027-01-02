@@ -21,7 +21,19 @@ import { ItemWPATable } from "@/components/ItemWPATable";
 import { OfflaneCountersTable } from "@/components/OfflaneCountersTable";
 import { RoleIcon } from "@/components/RoleIcon";
 import { RuneTreePanel } from "@/components/RuneTreePanel";
-import { apiFetch, AsyncState, buildQuery, ChampionDetailResponse, ItemSlotRow, PairRow, RoleDistributionRow } from "@/lib/api";
+import { ChampionDetailSkeleton } from "@/components/Skeletons";
+import {
+  apiFetch,
+  AsyncState,
+  buildQuery,
+  cancelPrefetch,
+  ChampionDetailResponse,
+  ItemSlotRow,
+  PairRow,
+  readSessionCache,
+  RoleDistributionRow,
+  schedulePrefetch,
+} from "@/lib/api";
 import { useFilters } from "@/lib/filters";
 import { formatBlindPickTier, formatRole, formatScalingLabel, formatTeamFitTier, ROLE_LIST } from "@/lib/labels";
 
@@ -72,6 +84,23 @@ function PairCard({
                     ? `/matchups/${champId}/${r.champion_id}`
                     : `/champions/${r.champion_id}`
                 }
+                onMouseEnter={() =>
+                  schedulePrefetch(
+                    linkMatchup
+                      ? `/api/v1/matchups/${champId}/${r.champion_id}`
+                      : `/api/v1/champions/${r.champion_id}`,
+                    100
+                  )
+                }
+                onMouseLeave={cancelPrefetch}
+                onTouchStart={() =>
+                  schedulePrefetch(
+                    linkMatchup
+                      ? `/api/v1/matchups/${champId}/${r.champion_id}`
+                      : `/api/v1/champions/${r.champion_id}`,
+                    0
+                  )
+                }
                 className="block rounded-xl px-2.5 py-2 hover:bg-white/[0.035] transition-colors group"
               >
                 <div className="flex items-center justify-between gap-3">
@@ -80,6 +109,10 @@ function PairCard({
                       <img
                         src={r.icon_url}
                         alt={r.name}
+                        width={32}
+                        height={32}
+                        loading="lazy"
+                        decoding="async"
                         className="w-8 h-8 rounded-lg ring-1 ring-white/10 object-cover bg-[#141824] shrink-0"
                       />
                     ) : (
@@ -467,7 +500,7 @@ function ChampionHero({
       <div className="relative p-6 sm:p-7 flex flex-col xl:flex-row xl:items-center justify-between gap-6">
         <div className="flex items-center gap-5">
           {c.icon_url ? (
-            <img src={c.icon_url} alt={c.name} className="w-[72px] h-[72px] rounded-2xl ring-1 ring-white/15 shadow-xl object-cover bg-[#141824] shrink-0" />
+            <img src={c.icon_url} alt={c.name} width={72} height={72} decoding="async" className="w-[72px] h-[72px] rounded-2xl ring-1 ring-white/15 shadow-xl object-cover bg-[#141824] shrink-0" />
           ) : (
             <div className="w-[72px] h-[72px] rounded-2xl ring-1 ring-white/15 bg-[#141824] flex items-center justify-center text-lg font-semibold text-zinc-300 shrink-0">
               {c.name.slice(0, 2)}
@@ -514,12 +547,21 @@ function useChampionData(champId: number, q: string) {
   useEffect(() => {
     if (!champId) return;
     let active = true;
-    apiFetch<ChampionDetailResponse>(`/api/v1/champions/${champId}${q}`)
+    const path = `/api/v1/champions/${champId}${q}`;
+    const snap = readSessionCache<ChampionDetailResponse>(path);
+    if (snap && retryTick === 0) {
+      void Promise.resolve().then(() => {
+        if (active) setReq({ key: q, state: { status: "ready", data: snap } });
+      });
+    }
+    apiFetch<ChampionDetailResponse>(path)
       .then((data) => {
         if (active) setReq({ key: q, state: { status: "ready", data } });
       })
       .catch((err: unknown) => {
-        if (active) setReq({ key: q, state: { status: "error", error: err instanceof Error ? err.message : "Failed to load champion" } });
+        if (active && (!snap || retryTick > 0)) {
+          setReq({ key: q, state: { status: "error", error: err instanceof Error ? err.message : "Failed to load champion" } });
+        }
       });
     return () => {
       active = false;
@@ -572,11 +614,7 @@ function resolveConditionedMatches(
 
 function ChampionStatusView({ error, onRetry }: { error: string | null; onRetry: () => void }) {
   if (error === null) {
-    return (
-      <div className="py-24 text-center text-zinc-500 text-sm">
-        Loading champion analytics…
-      </div>
-    );
+    return <ChampionDetailSkeleton />;
   }
   return (
     <div className="surface-card py-20 px-6 text-center space-y-3">

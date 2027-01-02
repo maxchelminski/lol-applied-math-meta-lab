@@ -15,7 +15,17 @@ import {
 import { ChampionPicker } from "@/components/ChampionPicker";
 import { FilterBar } from "@/components/FilterBar";
 import { RoleIcon } from "@/components/RoleIcon";
-import { apiFetch, AsyncState, buildQuery, DraftRecommendation, SpectralResponse } from "@/lib/api";
+import { SpectralSkeleton } from "@/components/Skeletons";
+import {
+  apiFetch,
+  AsyncState,
+  buildQuery,
+  cancelPrefetch,
+  DraftRecommendation,
+  readSessionCache,
+  schedulePrefetch,
+  SpectralResponse,
+} from "@/lib/api";
 import { useFilters } from "@/lib/filters";
 
 const CLUSTER_COLORS = [
@@ -370,11 +380,21 @@ function RecommendedPickCard({
   return (
     <div className={`rounded-xl bg-[#07090e] border border-white/[0.07] ${hoverBorder} p-4 transition-all space-y-3.5 group`}>
       <div className="flex items-center justify-between gap-2">
-        <Link href={`/champions/${rec.champion_id}`} className="flex items-center gap-3 min-w-0">
+        <Link
+          href={`/champions/${rec.champion_id}`}
+          onMouseEnter={() => schedulePrefetch(`/api/v1/champions/${rec.champion_id}`, 100)}
+          onMouseLeave={cancelPrefetch}
+          onTouchStart={() => schedulePrefetch(`/api/v1/champions/${rec.champion_id}`, 0)}
+          className="flex items-center gap-3 min-w-0"
+        >
           {rec.icon_url ? (
             <img
               src={rec.icon_url}
               alt={rec.name}
+              width={40}
+              height={40}
+              loading="lazy"
+              decoding="async"
               className="w-10 h-10 rounded-lg ring-1 ring-white/10 object-cover bg-[#141824] shrink-0"
             />
           ) : (
@@ -833,12 +853,21 @@ export default function SpectralPage() {
 
   useEffect(() => {
     let active = true;
-    apiFetch<SpectralResponse>(`/api/v1/spectral${q}`)
+    const path = `/api/v1/spectral${q}`;
+    const snap = readSessionCache<SpectralResponse>(path);
+    if (snap && retryTick === 0) {
+      void Promise.resolve().then(() => {
+        if (active) setSpecReq({ key: q, state: { status: "ready", data: snap } });
+      });
+    }
+    apiFetch<SpectralResponse>(path)
       .then((data) => {
         if (active) setSpecReq({ key: q, state: { status: "ready", data } });
       })
       .catch((err: unknown) => {
-        if (active) setSpecReq({ key: q, state: { status: "error", error: err instanceof Error ? err.message : "Failed to load" } });
+        if (active && (!snap || retryTick > 0)) {
+          setSpecReq({ key: q, state: { status: "error", error: err instanceof Error ? err.message : "Failed to load" } });
+        }
       });
     return () => {
       active = false;
@@ -975,9 +1004,7 @@ export default function SpectralPage() {
               </button>
             </div>
           ) : (
-            <div className="py-24 text-center text-zinc-500 text-sm">
-              Loading draft data…
-            </div>
+            <SpectralSkeleton />
           )
         ) : (
           <SpectralTabContent

@@ -19,7 +19,8 @@ import { ChampionPicker } from "@/components/ChampionPicker";
 import { FilterBar } from "@/components/FilterBar";
 import { ItemWPATable } from "@/components/ItemWPATable";
 import { RoleIcon } from "@/components/RoleIcon";
-import { apiFetch, AsyncState, buildQuery, ChampionMetaRow, ItemSlotRow, ScalingPoint } from "@/lib/api";
+import { MatchupSkeleton } from "@/components/Skeletons";
+import { apiFetch, AsyncState, buildQuery, ChampionMetaRow, ItemSlotRow, readSessionCache, ScalingPoint } from "@/lib/api";
 import { useFilters } from "@/lib/filters";
 import { formatScalingLabel } from "@/lib/labels";
 
@@ -126,7 +127,7 @@ function MatchupSideControls({
   const isA = side === "A";
   const st = MATCHUP_SIDE_STYLES[side];
   const icon = champ?.icon_url ? (
-    <img src={champ.icon_url} alt={champ.name} className={`w-16 h-16 rounded-2xl ring-1 ${st.ring} bg-[#141824] object-cover shrink-0`} />
+    <img src={champ.icon_url} alt={champ.name} width={64} height={64} decoding="async" className={`w-16 h-16 rounded-2xl ring-1 ${st.ring} bg-[#141824] object-cover shrink-0`} />
   ) : (
     <div className="w-16 h-16 rounded-2xl ring-1 ring-white/10 bg-[#141824] shrink-0" />
   );
@@ -207,12 +208,21 @@ function useMatchupData(champA: number, champB: number, q: string) {
   });
   useEffect(() => {
     let active = true;
-    apiFetch<MatchupResponse>(`/api/v1/matchups/${champA}/${champB}${q}`)
+    const path = `/api/v1/matchups/${champA}/${champB}${q}`;
+    const snap = readSessionCache<MatchupResponse>(path);
+    if (snap && retryTick === 0) {
+      void Promise.resolve().then(() => {
+        if (active) setReq({ key, state: { status: "ready", data: snap } });
+      });
+    }
+    apiFetch<MatchupResponse>(path)
       .then((data) => {
         if (active) setReq({ key, state: { status: "ready", data } });
       })
       .catch((err: unknown) => {
-        if (active) setReq({ key, state: { status: "error", error: err instanceof Error ? err.message : "Failed to load matchup" } });
+        if (active && (!snap || retryTick > 0)) {
+          setReq({ key, state: { status: "error", error: err instanceof Error ? err.message : "Failed to load matchup" } });
+        }
       });
     return () => {
       active = false;
@@ -286,7 +296,7 @@ function MatchupAnalysisContent({
         </div>
       );
     }
-    return <div className="py-20 text-center text-zinc-500 text-sm">Loading matchup analysis…</div>;
+    return <MatchupSkeleton />;
   }
   const combinedScaling = buildCombinedScaling(data);
   return (

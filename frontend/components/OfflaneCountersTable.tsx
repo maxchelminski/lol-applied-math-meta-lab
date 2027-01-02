@@ -3,7 +3,7 @@
 import { useState } from "react";
 import Link from "next/link";
 import { RoleIcon } from "@/components/RoleIcon";
-import { OfflaneRoleCounters, PairRow } from "@/lib/api";
+import { cancelPrefetch, OfflaneRoleCounters, PairRow, schedulePrefetch } from "@/lib/api";
 import { formatRole } from "@/lib/labels";
 
 type OfflaneSort = "worst" | "best" | "games";
@@ -71,6 +71,19 @@ function OfflaneStrip({
           <Link
             key={m.champion_id}
             href={`/matchups/${champId}/${m.champion_id}?roleA=${encodeURIComponent(myRole)}&roleB=${encodeURIComponent(row.role)}`}
+            onMouseEnter={() =>
+              schedulePrefetch(
+                `/api/v1/matchups/${champId}/${m.champion_id}?role_a=${encodeURIComponent(myRole)}&role_b=${encodeURIComponent(row.role)}`,
+                100
+              )
+            }
+            onMouseLeave={cancelPrefetch}
+            onTouchStart={() =>
+              schedulePrefetch(
+                `/api/v1/matchups/${champId}/${m.champion_id}?role_a=${encodeURIComponent(myRole)}&role_b=${encodeURIComponent(row.role)}`,
+                0
+              )
+            }
             title={`${m.name} (${roleLabel}) · Raw ${m.raw_delta >= 0 ? "+" : ""}${m.raw_delta.toFixed(2)}%`}
             className="flex w-[68px] shrink-0 flex-col items-center rounded-lg px-1 py-1 hover:bg-white/[0.05] transition-colors group"
           >
@@ -79,6 +92,10 @@ function OfflaneStrip({
                 <img
                   src={m.icon_url}
                   alt={m.name}
+                  width={40}
+                  height={40}
+                  loading="lazy"
+                  decoding="async"
                   className="h-10 w-10 rounded-lg ring-1 ring-white/10 object-cover bg-[#141824] group-hover:ring-emerald-400/50 transition-all"
                 />
               ) : (
