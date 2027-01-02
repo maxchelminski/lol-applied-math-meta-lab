@@ -15,7 +15,7 @@ import {
   XAxis,
   YAxis,
 } from "recharts";
-import { ArrowLeft, Loader2 } from "lucide-react";
+import { ArrowLeft, Info, Loader2 } from "lucide-react";
 import { FilterBar } from "@/components/FilterBar";
 import { ItemWPATable } from "@/components/ItemWPATable";
 import { OfflaneCountersTable } from "@/components/OfflaneCountersTable";
@@ -70,6 +70,29 @@ function formatSignedPct(val: number): string {
   return `${val >= 0 ? "+" : ""}${val.toFixed(2)}%`;
 }
 
+function DeltaInfoTip() {
+  return (
+    <div className="relative group/tip shrink-0">
+      <button
+        type="button"
+        aria-label="How confidence-adjusted delta is calculated"
+        className="flex h-6 w-6 items-center justify-center rounded-full text-zinc-500 hover:bg-white/[0.06] hover:text-zinc-200 focus:outline-none focus:text-zinc-200 transition-colors cursor-help"
+      >
+        <Info className="h-3.5 w-3.5" />
+      </button>
+      <div
+        role="tooltip"
+        className="pointer-events-none invisible opacity-0 group-hover/tip:visible group-hover/tip:opacity-100 group-focus-within/tip:visible group-focus-within/tip:opacity-100 transition-opacity duration-100 absolute right-0 top-full mt-1.5 z-30 w-64 rounded-xl border border-white/[0.12] bg-[#141824]/98 p-3 text-left shadow-2xl shadow-black/75 backdrop-blur-xl"
+      >
+        <div className="text-[11px] font-semibold text-white">Confidence-Adjusted Delta</div>
+        <p className="mt-1 text-[11px] leading-relaxed text-zinc-400">
+          Compares actual WR against expected WR from both champions&apos; standalone strengths, then pulls small-sample pairs closer to 0% so lucky streaks don&apos;t outrank proven results. More games = closer to the raw difference.
+        </p>
+      </div>
+    </div>
+  );
+}
+
 function PairCard({
   title,
   subtitle,
@@ -92,8 +115,13 @@ function PairCard({
 
   return (
     <section className="surface-card p-5">
-      <h2 className="text-[14px] font-semibold text-white">{title}</h2>
-      <p className="text-xs text-zinc-500 mt-0.5 mb-4">{subtitle}</p>
+      <div className="flex items-start justify-between gap-2 mb-4">
+        <div>
+          <h2 className="text-[14px] font-semibold text-white">{title}</h2>
+          <p className="text-xs text-zinc-500 mt-0.5">{subtitle}</p>
+        </div>
+        <DeltaInfoTip />
+      </div>
       <div className="space-y-1.5">
         {rows.length === 0 ? (
           <p className="text-xs text-zinc-500 py-10 text-center">
