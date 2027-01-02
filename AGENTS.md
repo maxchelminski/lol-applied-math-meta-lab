@@ -34,5 +34,6 @@ Prefer compiler and linter errors over prose instructions:
   - Enforce a cognitive/cyclomatic complexity cap (≤ 10–15).
   - Forbid bare `eslint-disable` comments without a specific rule name and description.
 
-## 4. Verification
+## 4. Verification & Testing
+- **Follow [TESTS.md](TESTS.md)** whenever creating, modifying, or reviewing tests. Read it before touching any test file so every test validates meaningful behaviour, invariants, or contracts without brittle assertions, order dependence, or false positives.
 - After code changes, run type-checking, linting, and tests and **fix all reported errors** rather than suppressing them or widening types.
