@@ -190,8 +190,9 @@ def test_meta_primary_role_stats_match_champion_detail_endpoint(
     assert d_explicit["counters_strong"] or d_explicit["counters_weak"]
     assert all(row["role"] == primary_role for row in d_explicit["counters_strong"])
     assert all(row["role"] == primary_role for row in d_explicit["counters_weak"])
-    assert d_explicit["synergies"]
+    assert d_explicit["synergies"] or d_explicit["anti_synergies"]
     assert all(row["role"] != primary_role for row in d_explicit["synergies"])
+    assert all(row["role"] != primary_role and row["delta"] < 0 for row in d_explicit["anti_synergies"])
 
 
 def test_champion_detail_returns_role_scoped_analytics_contract(
@@ -547,14 +548,18 @@ def test_format_champion_pairs_scopes_lane_counters_and_excludes_same_role_syner
         {"champ_a": 14, "role_a": "TOP", "champ_b": 876, "role_b": "JUNGLE", "games": 420, "wins": 260, "expected_wr": 0.5, "raw_delta": 0.12, "shrunk_delta": 0.03},
         {"champ_a": 14, "role_a": "JUNGLE", "champ_b": 234, "role_b": "JUNGLE", "games": 10, "wins": 8, "expected_wr": 0.5, "raw_delta": 0.30, "shrunk_delta": 0.02},
         {"champ_a": 14, "role_a": "JUNGLE", "champ_b": 61, "role_b": "MID", "games": 300, "wins": 170, "expected_wr": 0.5, "raw_delta": 0.067, "shrunk_delta": 0.01},
+        {"champ_a": 14, "role_a": "JUNGLE", "champ_b": 81, "role_b": "BOT", "games": 300, "wins": 130, "expected_wr": 0.5, "raw_delta": -0.067, "shrunk_delta": -0.012},
+        {"champ_a": 14, "role_a": "TOP", "champ_b": 121, "role_b": "JUNGLE", "games": 300, "wins": 110, "expected_wr": 0.5, "raw_delta": -0.133, "shrunk_delta": -0.03},
     ])
     jg_strong, _ = format_champion_pairs(ctr_df, 14, limit=8, same_role_only=True, my_role="JUNGLE")
     assert [r["champion_id"] for r in jg_strong] == [64]
     assert jg_strong[0]["role"] == "JUNGLE"
 
-    jg_syn, _ = format_champion_pairs(syn_df, 14, limit=8, same_role_only=False, my_role="JUNGLE")
+    jg_syn, jg_anti = format_champion_pairs(syn_df, 14, limit=8, same_role_only=False, my_role="JUNGLE")
     assert [r["champion_id"] for r in jg_syn] == [61]
     assert jg_syn[0]["role"] == "MID"
+    assert [r["champion_id"] for r in jg_anti] == [81]
+    assert jg_anti[0]["role"] == "BOT"
 
 
 def test_spectral_topology_gates_flex_roles_by_games_share_and_win_rate() -> None:

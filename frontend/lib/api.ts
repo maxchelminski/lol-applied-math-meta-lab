@@ -174,6 +174,7 @@ export interface ChampionDetailResponse {
     buckets: { bucket: string; games: number; win_rate: number }[];
   };
   synergies: PairRow[];
+  anti_synergies?: PairRow[];
   counters_strong: PairRow[];
   counters_weak: PairRow[];
   offlane_counters?: OfflaneRoleCounters[];

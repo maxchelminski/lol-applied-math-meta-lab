@@ -459,7 +459,9 @@ def _compute_champion_detail(champion_id: int, f: QueryFilters, ctx: str, min_ga
     centrality = _resolve_team_fit_for_role(
         bundle["team_fit_details"], champion_id, role_filter, float(node.get("centrality", 50.0))
     )
-    best_synergies, _ = format_champion_pairs(bundle["synergy_df"], champion_id, limit=8, my_role=pair_role)
+    best_synergies, worst_synergies = format_champion_pairs(
+        bundle["synergy_df"], champion_id, limit=8, my_role=pair_role
+    )
     best_vs, worst_vs = format_champion_pairs(
         bundle["counters_all"], champion_id, limit=8, same_role_only=True, my_role=pair_role
     )
@@ -493,6 +495,7 @@ def _compute_champion_detail(champion_id: int, f: QueryFilters, ctx: str, min_ga
         "scaling": scaling,
         "mastery": mastery,
         "synergies": best_synergies,
+        "anti_synergies": worst_synergies,
         "counters_strong": best_vs,
         "counters_weak": worst_vs,
         "offlane_counters": format_offlane_counters_by_role(bundle["counters_all"], champion_id, effective_role),

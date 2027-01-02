@@ -708,8 +708,17 @@ function ChampionAnalyticsBody({
         <PowerCurveCard data={data} />
         <MasteryCurveCard data={data} />
       </div>
-      <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
         <PairCard title="Best Synergies" subtitle="Best teammates" rows={data.synergies} champId={champId} myRole={activeRole} />
+        <PairCard
+          title="Worst Synergies"
+          subtitle="Teammates to avoid pairing with"
+          rows={data.anti_synergies ?? []}
+          champId={champId}
+          myRole={activeRole}
+        />
+      </div>
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
         <PairCard title="Strong Against (Lane)" subtitle="Best lane matchups" rows={data.counters_strong} champId={champId} myRole={activeRole} linkMatchup />
         <PairCard title="Weak Against (Lane)" subtitle="Hardest lane matchups" rows={data.counters_weak} champId={champId} myRole={activeRole} linkMatchup />
       </div>
