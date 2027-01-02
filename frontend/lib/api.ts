@@ -107,6 +107,7 @@ export interface PairRow {
   champion_id: number;
   name: string;
   icon_url: string;
+  role?: string | null;
   games: number;
   win_rate: number;
   expected_wr?: number;
@@ -135,6 +136,7 @@ export interface ChampionDetailResponse {
     title: string;
     icon_url: string;
     role: string;
+    active_role?: string;
     games: number;
     win_rate: number;
     pick_rate: number;

@@ -674,3 +674,49 @@ def test_summary_aggregators_match_raw_functions() -> None:
     mc_raw = compute_mastery_curve(raw_parts)
     mc_sum = compute_mastery_curve_from_summary(repo.fetch_mastery_summary(f), cid)
     assert mc_raw == mc_sum
+
+
+def test_role_scoped_pairs_and_meta_consistency(client: TestClient) -> None:
+    import pandas as pd
+
+    from app.analytics.interactions import format_champion_pairs
+
+    # 1. Jungle lane counters must NEVER leak Top lane matchups, and Jungle synergies must NEVER include other Junglers
+    ctr_df = pd.DataFrame([
+        # Sion TOP vs Teemo TOP (huge spread, must NOT appear when viewing Sion JUNGLE)
+        {"champ_a": 14, "role_a": "TOP", "champ_b": 17, "role_b": "TOP", "games": 500, "wins": 300, "expected_wr": 0.5, "raw_delta": 0.10, "shrunk_delta": 0.04},
+        # Sion JUNGLE vs Lee Sin JUNGLE (must appear for Sion JUNGLE)
+        {"champ_a": 14, "role_a": "JUNGLE", "champ_b": 64, "role_b": "JUNGLE", "games": 400, "wins": 220, "expected_wr": 0.5, "raw_delta": 0.05, "shrunk_delta": 0.015},
+    ])
+    syn_df = pd.DataFrame([
+        # Sion TOP + Lillia JUNGLE synergy (must NOT appear when viewing Sion JUNGLE)
+        {"champ_a": 14, "role_a": "TOP", "champ_b": 876, "role_b": "JUNGLE", "games": 420, "wins": 260, "expected_wr": 0.5, "raw_delta": 0.12, "shrunk_delta": 0.03},
+        # Noisy same-role JUNGLE + JUNGLE synergy (must be excluded for JUNGLE)
+        {"champ_a": 14, "role_a": "JUNGLE", "champ_b": 234, "role_b": "JUNGLE", "games": 10, "wins": 8, "expected_wr": 0.5, "raw_delta": 0.30, "shrunk_delta": 0.02},
+        # Valid Sion JUNGLE + Orianna MID synergy
+        {"champ_a": 14, "role_a": "JUNGLE", "champ_b": 61, "role_b": "MID", "games": 300, "wins": 170, "expected_wr": 0.5, "raw_delta": 0.067, "shrunk_delta": 0.01},
+    ])
+    jg_strong, _ = format_champion_pairs(ctr_df, 14, limit=8, same_role_only=True, my_role="JUNGLE")
+    assert [r["champion_id"] for r in jg_strong] == [64]
+    assert jg_strong[0]["role"] == "JUNGLE"
+
+    jg_syn, _ = format_champion_pairs(syn_df, 14, limit=8, same_role_only=False, my_role="JUNGLE")
+    assert [r["champion_id"] for r in jg_syn] == [61]
+    assert jg_syn[0]["role"] == "MID"
+
+    # 2. Main table ALL-roles row matches champion detail PRIMARY & explicit role identically
+    meta = client.get("/api/v1/meta?role=ALL").json()["champions"]
+    sample = meta[0]
+    cid, primary_role = sample["champion_id"], sample["role"]
+    d_primary = client.get(f"/api/v1/champions/{cid}?role=PRIMARY").json()
+    d_explicit = client.get(f"/api/v1/champions/{cid}?role={primary_role}").json()
+    assert d_primary["champion"]["active_role"] == primary_role
+    assert d_primary["champion"]["win_rate"] == sample["win_rate"]
+    assert d_primary["champion"]["games"] == sample["games"]
+    assert d_explicit["champion"]["win_rate"] == sample["win_rate"]
+    assert d_explicit["champion"]["games"] == sample["games"]
+    # Offlane counters exclude primary_role; lane counters include ONLY primary_role
+    assert all(row["role"] != primary_role for row in d_explicit["offlane_counters"])
+    assert all(row["role"] == primary_role for row in d_explicit["counters_strong"])
+    assert all(row["role"] == primary_role for row in d_explicit["counters_weak"])
+    assert all(row["role"] != primary_role for row in d_explicit["synergies"])

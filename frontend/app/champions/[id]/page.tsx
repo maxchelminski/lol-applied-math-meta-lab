@@ -2,7 +2,7 @@
 
 import { useEffect, useMemo, useState } from "react";
 import Link from "next/link";
-import { useParams } from "next/navigation";
+import { useParams, useRouter, useSearchParams } from "next/navigation";
 import {
   Area,
   AreaChart,
@@ -45,17 +45,40 @@ function deltaColor(v: number): string {
   return "text-zinc-400";
 }
 
+function buildPairLink(
+  champId: number,
+  partner: PairRow,
+  myRole: string,
+  linkMatchup: boolean
+): { href: string; prefetchPath: string } {
+  if (linkMatchup) {
+    const roleQs = myRole !== "ALL" ? `?roleA=${encodeURIComponent(myRole)}&roleB=${encodeURIComponent(myRole)}` : "";
+    const apiQs = myRole !== "ALL" ? `?role_a=${encodeURIComponent(myRole)}&role_b=${encodeURIComponent(myRole)}` : "";
+    return {
+      href: `/matchups/${champId}/${partner.champion_id}${roleQs}`,
+      prefetchPath: `/api/v1/matchups/${champId}/${partner.champion_id}${apiQs}`,
+    };
+  }
+  const targetRole = partner.role || "PRIMARY";
+  return {
+    href: partner.role ? `/champions/${partner.champion_id}?role=${encodeURIComponent(partner.role)}` : `/champions/${partner.champion_id}`,
+    prefetchPath: `/api/v1/champions/${partner.champion_id}?role=${encodeURIComponent(targetRole)}`,
+  };
+}
+
 function PairCard({
   title,
   subtitle,
   rows,
   champId,
+  myRole,
   linkMatchup,
 }: {
   title: string;
   subtitle: string;
   rows: PairRow[];
   champId: number;
+  myRole: string;
   linkMatchup?: boolean;
 }) {
   const maxAbs = useMemo(
@@ -76,31 +99,14 @@ function PairCard({
           rows.map((r) => {
             const barWidth = Math.min(100, (Math.abs(r.delta) / maxAbs) * 100);
             const positive = r.delta >= 0;
+            const { href, prefetchPath } = buildPairLink(champId, r, myRole, Boolean(linkMatchup));
             return (
               <Link
                 key={r.champion_id}
-                href={
-                  linkMatchup
-                    ? `/matchups/${champId}/${r.champion_id}`
-                    : `/champions/${r.champion_id}`
-                }
-                onMouseEnter={() =>
-                  schedulePrefetch(
-                    linkMatchup
-                      ? `/api/v1/matchups/${champId}/${r.champion_id}`
-                      : `/api/v1/champions/${r.champion_id}`,
-                    100
-                  )
-                }
+                href={href}
+                onMouseEnter={() => schedulePrefetch(prefetchPath, 100)}
                 onMouseLeave={cancelPrefetch}
-                onTouchStart={() =>
-                  schedulePrefetch(
-                    linkMatchup
-                      ? `/api/v1/matchups/${champId}/${r.champion_id}`
-                      : `/api/v1/champions/${r.champion_id}`,
-                    0
-                  )
-                }
+                onTouchStart={() => schedulePrefetch(prefetchPath, 0)}
                 className="block rounded-xl px-2.5 py-2 hover:bg-white/[0.035] transition-colors group"
               >
                 <div className="flex items-center justify-between gap-3">
@@ -698,9 +704,9 @@ function ChampionAnalyticsBody({
         <MasteryCurveCard data={data} />
       </div>
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-        <PairCard title="Best Synergies" subtitle="Best teammates" rows={data.synergies} champId={champId} />
-        <PairCard title="Strong Against (Lane)" subtitle="Best lane matchups" rows={data.counters_strong} champId={champId} linkMatchup />
-        <PairCard title="Weak Against (Lane)" subtitle="Hardest lane matchups" rows={data.counters_weak} champId={champId} linkMatchup />
+        <PairCard title="Best Synergies" subtitle="Best teammates" rows={data.synergies} champId={champId} myRole={activeRole} />
+        <PairCard title="Strong Against (Lane)" subtitle="Best lane matchups" rows={data.counters_strong} champId={champId} myRole={activeRole} linkMatchup />
+        <PairCard title="Weak Against (Lane)" subtitle="Hardest lane matchups" rows={data.counters_weak} champId={champId} myRole={activeRole} linkMatchup />
       </div>
       {data.offlane_counters && data.offlane_counters.length > 0 && (
         <OfflaneCountersTable
@@ -713,10 +719,27 @@ function ChampionAnalyticsBody({
   );
 }
 
+function resolveChampionActiveRole(
+  urlRole: string | null,
+  data: ChampionDetailResponse | null
+): string {
+  if (urlRole) return urlRole;
+  return data?.champion.active_role ?? data?.champion.role ?? "ALL";
+}
+
+function serializeSelectedItems(items: Record<number, number>): string {
+  return Object.entries(items)
+    .sort(([a], [b]) => Number(a) - Number(b))
+    .map(([s, id]) => `${s}:${id}`)
+    .join(",");
+}
+
 export default function ChampionDetailPage() {
   const params = useParams<{ id: string }>();
+  const searchParams = useSearchParams();
+  const router = useRouter();
   const champId = Number(params.id);
-  const { filters, setFilters } = useFilters();
+  const { filters } = useFilters();
   const [context, setContext] = useState("all");
   const [selectionState, setSelectionState] = useState<{ champId: number; items: Record<number, number> }>({
     champId,
@@ -727,18 +750,17 @@ export default function ChampionDetailPage() {
     [selectionState, champId]
   );
 
+  const rawRole = searchParams.get("role");
+  const urlRole = rawRole ? rawRole.toUpperCase() : null;
   const filterParams = {
     start_date: filters.startDate,
     end_date: filters.endDate,
     tier: filters.tier,
     region: filters.region,
-    role: filters.role,
+    role: urlRole ?? "PRIMARY",
   };
   const baseQuery = buildQuery(filterParams);
-  const selectedParam = useMemo(
-    () => Object.entries(selectedItems).sort(([a], [b]) => Number(a) - Number(b)).map(([s, id]) => `${s}:${id}`).join(","),
-    [selectedItems]
-  );
+  const selectedParam = useMemo(() => serializeSelectedItems(selectedItems), [selectedItems]);
   const itemsOverrideActive = context !== "all" || Boolean(selectedParam);
   const itemsQuery = buildQuery({ ...filterParams, context, selected: selectedParam || undefined });
 
@@ -746,6 +768,7 @@ export default function ChampionDetailPage() {
   const { override, error: itemsError, loading: itemsLoading } = useScopedItems(champId, itemsQuery, itemsOverrideActive);
   const itemSlots = override?.item_slots ?? data?.item_slots ?? [];
   const conditionedMatches = resolveConditionedMatches(selectedParam, override);
+  const activeRole = resolveChampionActiveRole(urlRole, data);
 
   const handleToggleItem = (slotIndex: number, itemId: number) =>
     setSelectionState((prev) => toggleSlotSelection(prev, champId, slotIndex, itemId));
@@ -754,7 +777,7 @@ export default function ChampionDetailPage() {
 
   return (
     <div className="min-h-screen bg-[#07090e]">
-      <FilterBar />
+      <FilterBar showRole={false} />
       <main className="max-w-[1380px] mx-auto px-5 sm:px-8 py-7 space-y-6">
         <div className="flex items-center gap-3">
           <Link
@@ -778,7 +801,7 @@ export default function ChampionDetailPage() {
           <ChampionAnalyticsBody
             data={data}
             champId={champId}
-            activeRole={filters.role}
+            activeRole={activeRole}
             loading={loading}
             context={context}
             onContextChange={setContext}
@@ -790,7 +813,7 @@ export default function ChampionDetailPage() {
             itemsLoading={itemsLoading}
             conditionedMatches={conditionedMatches}
             onSelectRole={(role) => {
-              setFilters((prev) => ({ ...prev, role }));
+              router.replace(`/champions/${champId}?role=${encodeURIComponent(role)}`, { scroll: false });
               setSelectionState({ champId, items: {} });
             }}
           />

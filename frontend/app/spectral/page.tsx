@@ -381,10 +381,10 @@ function RecommendedPickCard({
     <div className={`rounded-xl bg-[#07090e] border border-white/[0.07] ${hoverBorder} p-4 transition-all space-y-3.5 group`}>
       <div className="flex items-center justify-between gap-2">
         <Link
-          href={`/champions/${rec.champion_id}`}
-          onMouseEnter={() => schedulePrefetch(`/api/v1/champions/${rec.champion_id}`, 100)}
+          href={`/champions/${rec.champion_id}?role=${encodeURIComponent(rec.role)}`}
+          onMouseEnter={() => schedulePrefetch(`/api/v1/champions/${rec.champion_id}?role=${encodeURIComponent(rec.role)}`, 100)}
           onMouseLeave={cancelPrefetch}
-          onTouchStart={() => schedulePrefetch(`/api/v1/champions/${rec.champion_id}`, 0)}
+          onTouchStart={() => schedulePrefetch(`/api/v1/champions/${rec.champion_id}?role=${encodeURIComponent(rec.role)}`, 0)}
           className="flex items-center gap-3 min-w-0"
         >
           {rec.icon_url ? (

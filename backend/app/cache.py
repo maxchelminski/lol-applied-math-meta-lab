@@ -28,6 +28,7 @@ class PairBundle(TypedDict):
     counters_all: pd.DataFrame
     role_spread_matrix: dict[tuple[str, str], float]
     blind_details: dict[int, dict[str, Any]]
+    team_fit_details: dict[int, dict[str, Any]]
     topo: dict[str, Any]
 
 logger = logging.getLogger(__name__)

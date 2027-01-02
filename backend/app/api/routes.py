@@ -18,6 +18,7 @@ from app.analytics.interactions import (
     compute_blindability_details,
     compute_regularized_pairs,
     compute_role_spread_matrix,
+    compute_synergy_team_fit_details,
     format_champion_pairs,
     format_offlane_counters_by_role,
 )
@@ -107,6 +108,10 @@ def _get_pair_bundle(repo: AnalyticsRepository, f: QueryFilters) -> PairBundle:
         cached_mat = counters_all.attrs.get("role_spread_matrix")
         role_spread_matrix = cached_mat if isinstance(cached_mat, dict) else compute_role_spread_matrix(counters_all)
         blind_details = compute_blindability_details(counters_all, role_spread_matrix=role_spread_matrix)
+        syn_mat = synergy_df.attrs.get("role_spread_matrix")
+        team_fit_details = compute_synergy_team_fit_details(
+            synergy_df, synergy_role_matrix=syn_mat if isinstance(syn_mat, dict) else None
+        )
         blind_map = {k: v["blindability"] for k, v in blind_details.items()}
         topo = compute_spectral_topology(synergy_df, counters_all, parts_summary, blind_map)
         return {
@@ -119,6 +124,7 @@ def _get_pair_bundle(repo: AnalyticsRepository, f: QueryFilters) -> PairBundle:
             "counters_all": counters_all,
             "role_spread_matrix": role_spread_matrix,
             "blind_details": blind_details,
+            "team_fit_details": team_fit_details,
             "topo": topo,
         }
 
@@ -224,12 +230,30 @@ def _primary_role_stats(
     return primary_role, primary_role_games, champ_total_games
 
 
+def _filter_to_primary_roles(df: pd.DataFrame, primary_role: dict[int, str]) -> pd.DataFrame:
+    if df.empty or "champion_id" not in df.columns or "role" not in df.columns:
+        return df
+    expected = df["champion_id"].astype(int).map(primary_role)
+    return df[df["role"].astype(str).str.upper() == expected.fillna("").str.upper()]
+
+
 def _resolve_blind_for_role(blind_details: dict[int, dict[str, Any]], cid: int, role_filter: str) -> dict[str, Any]:
     empty: dict[str, Any] = {"blindability": None, "counter_risk_pct": None, "true_spread_pct": None, "role_spreads": {}}
     entry = blind_details.get(cid)
     if not entry:
         return empty
     return entry if role_filter == "ALL" else dict(entry.get("by_role", {}).get(role_filter, empty))
+
+
+def _resolve_team_fit_for_role(
+    team_fit_details: dict[int, dict[str, Any]], cid: int, role_filter: str, fallback: float = 50.0
+) -> float:
+    entry = team_fit_details.get(cid)
+    if not entry:
+        return fallback
+    if role_filter == "ALL":
+        return float(entry.get("centrality", fallback))
+    return float(entry.get("by_role", {}).get(role_filter, fallback))
 
 
 def _compute_meta_overview(f: QueryFilters) -> dict[str, Any]:
@@ -239,16 +263,29 @@ def _compute_meta_overview(f: QueryFilters) -> dict[str, Any]:
         return {"champions": [], "total_matches_sampled": 0}
 
     role_filter = (f.role or "ALL").upper()
-    parts_df = _filter_by_role(parts_all, role_filter)
+    primary_role, primary_role_games, champ_total_games = _primary_role_stats(
+        parts_all, _filter_by_role(parts_all, role_filter)
+    )
+    if role_filter == "ALL":
+        parts_df = _filter_to_primary_roles(parts_all, primary_role)
+        scaling_src = _filter_to_primary_roles(bundle["scaling_summary"], primary_role)
+        mastery_src = _filter_to_primary_roles(bundle["mastery_summary"], primary_role)
+        effective_matches = max(1.0, float(parts_all["games"].sum()) / 10.0)
+    else:
+        parts_df = _filter_by_role(parts_all, role_filter)
+        scaling_src = _filter_by_role(bundle["scaling_summary"], role_filter)
+        mastery_src = _filter_by_role(bundle["mastery_summary"], role_filter)
+        effective_matches = max(1.0, float(parts_df["games"].sum()) / 2.0)
+
     if parts_df.empty:
         return {"champions": [], "total_matches_sampled": 0}
 
     blind_details = bundle["blind_details"]
+    team_fit_details = bundle["team_fit_details"]
     node_map = {n["champion_id"]: n for n in bundle["topo"].get("nodes", [])}
-    scaling_map = compute_all_scaling_archetypes(_filter_by_role(bundle["scaling_summary"], role_filter))
-    mastery_map = compute_all_mastery_deltas_from_summary(_filter_by_role(bundle["mastery_summary"], role_filter))
+    scaling_map = compute_all_scaling_archetypes(scaling_src)
+    mastery_map = compute_all_mastery_deltas_from_summary(mastery_src)
 
-    effective_matches = max(1.0, float(parts_df["games"].sum()) / (10.0 if role_filter == "ALL" else 2.0))
     games_f = parts_df["games"].astype(float)
     work = parts_df.assign(
         _kw=parts_df["kills"].astype(float) * games_f,
@@ -258,7 +295,6 @@ def _compute_meta_overview(f: QueryFilters) -> dict[str, Any]:
     grouped = work.groupby("champion_id", as_index=False).agg(
         games=("games", "sum"), wins=("wins", "sum"), kw=("_kw", "sum"), dw=("_dw", "sum"), aw=("_aw", "sum")
     )
-    primary_role, primary_role_games, champ_total_games = _primary_role_stats(parts_all, parts_df)
 
     champs_out: list[dict[str, Any]] = []
     for _, r in grouped.iterrows():
@@ -266,14 +302,15 @@ def _compute_meta_overview(f: QueryFilters) -> dict[str, Any]:
         meta = ddragon.get_champion(cid)
         n_games = int(r["games"])
         denom = max(1, n_games)
+        champ_role = primary_role.get(cid, "MID").upper()
         sc = scaling_map.get(cid, {"archetype": "Flat", "slope": 0.0, "sparkline": []})
-        bd = _resolve_blind_for_role(blind_details, cid, role_filter)
+        bd = _resolve_blind_for_role(blind_details, cid, champ_role)
         node = node_map.get(cid, {})
         champs_out.append({
             "champion_id": cid,
             "name": meta["name"],
             "icon_url": meta["icon_url"],
-            "role": primary_role.get(cid, "MID"),
+            "role": champ_role,
             "role_share": round(primary_role_games.get(cid, n_games) / max(1, champ_total_games.get(cid, n_games)) * 100.0, 2),
             "games": n_games,
             "win_rate": round(float(r["wins"]) / denom * 100.0, 2),
@@ -282,7 +319,7 @@ def _compute_meta_overview(f: QueryFilters) -> dict[str, Any]:
             "blindability": bd["blindability"],
             "counter_risk_pct": bd["counter_risk_pct"],
             "true_spread_pct": bd["true_spread_pct"],
-            "centrality": node.get("centrality", 50.0),
+            "centrality": _resolve_team_fit_for_role(team_fit_details, cid, champ_role, float(node.get("centrality", 50.0))),
             "cluster_name": node.get("cluster_name", "Generalist"),
             "scaling_archetype": sc["archetype"],
             "scaling_slope": sc["slope"],
@@ -317,6 +354,9 @@ def champion_items_conditioned(
     min_games: int = Query(15, ge=1, le=500),
 ) -> dict[str, Any]:
     repo = get_repository()
+    if (f.role or "").upper() == "PRIMARY":
+        bundle = _get_pair_bundle(repo, f)
+        f = replace(f, role=_resolve_champion_role_filter(bundle["parts_summary"], champion_id, "PRIMARY"))
     ctx = _normalize_context(context)
     parsed_selected = _parse_selected_items(selected)
     if not parsed_selected:
@@ -367,39 +407,71 @@ def _champion_headline_stats(
     return n_games, wr, pick_rate, kda, str(top_role_row["role"])
 
 
+def _resolve_champion_role_filter(parts_summary: pd.DataFrame, champion_id: int, requested_role: str) -> str:
+    role_key = (requested_role or "PRIMARY").upper()
+    if role_key != "PRIMARY":
+        return role_key
+    champ_rows = parts_summary[parts_summary["champion_id"] == champion_id]
+    if champ_rows.empty:
+        raise HTTPException(status_code=404, detail="No data found for champion with current filters")
+    return str(champ_rows.sort_values("games", ascending=False).iloc[0]["role"]).upper()
+
+
 def _compute_champion_detail(champion_id: int, f: QueryFilters, ctx: str, min_games: int) -> dict[str, Any]:
     repo = get_repository()
-    with ThreadPoolExecutor(max_workers=6) as pool:
-        f_bundle = pool.submit(_get_pair_bundle, repo, f)
-        f_runes = pool.submit(repo.fetch_rune_summary, f, champion_id)
-        f_items = pool.submit(_get_champion_item_summary, repo, champion_id, f)
-        f_sc_min = pool.submit(repo.fetch_scaling_minute_agg, f, champion_id)
-        f_sc_lvl = pool.submit(repo.fetch_scaling_level_agg, f, champion_id)
-        f_dur = pool.submit(repo.fetch_match_duration_agg, f, champion_id)
-        bundle = f_bundle.result()
-        rune_summary = f_runes.result()
-        item_summary = f_items.result()
-        min_agg, lvl_agg, dur_agg = f_sc_min.result(), f_sc_lvl.result(), f_dur.result()
+    requested = (f.role or "PRIMARY").upper()
+    if requested == "PRIMARY":
+        bundle = _get_pair_bundle(repo, f)
+        parts_summary = bundle["parts_summary"]
+        if parts_summary.empty:
+            raise HTTPException(status_code=404, detail="No data found for champion with current filters")
+        role_filter = _resolve_champion_role_filter(parts_summary, champion_id, requested)
+        f_eff = replace(f, role=role_filter)
+        with ThreadPoolExecutor(max_workers=5) as pool:
+            f_runes = pool.submit(repo.fetch_rune_summary, f_eff, champion_id)
+            f_items = pool.submit(_get_champion_item_summary, repo, champion_id, f_eff)
+            f_sc_min = pool.submit(repo.fetch_scaling_minute_agg, f_eff, champion_id)
+            f_sc_lvl = pool.submit(repo.fetch_scaling_level_agg, f_eff, champion_id)
+            f_dur = pool.submit(repo.fetch_match_duration_agg, f_eff, champion_id)
+            rune_summary, item_summary = f_runes.result(), f_items.result()
+            min_agg, lvl_agg, dur_agg = f_sc_min.result(), f_sc_lvl.result(), f_dur.result()
+    else:
+        role_filter = requested
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            f_bundle = pool.submit(_get_pair_bundle, repo, f)
+            f_runes = pool.submit(repo.fetch_rune_summary, f, champion_id)
+            f_items = pool.submit(_get_champion_item_summary, repo, champion_id, f)
+            f_sc_min = pool.submit(repo.fetch_scaling_minute_agg, f, champion_id)
+            f_sc_lvl = pool.submit(repo.fetch_scaling_level_agg, f, champion_id)
+            f_dur = pool.submit(repo.fetch_match_duration_agg, f, champion_id)
+            bundle = f_bundle.result()
+            rune_summary, item_summary = f_runes.result(), f_items.result()
+            min_agg, lvl_agg, dur_agg = f_sc_min.result(), f_sc_lvl.result(), f_dur.result()
+        parts_summary = bundle["parts_summary"]
+        if parts_summary.empty:
+            raise HTTPException(status_code=404, detail="No data found for champion with current filters")
 
-    parts_summary = bundle["parts_summary"]
-    if parts_summary.empty:
-        raise HTTPException(status_code=404, detail="No data found for champion with current filters")
-
-    role_filter = (f.role or "ALL").upper()
     n_games, wr, pick_rate, kda, primary_role = _champion_headline_stats(parts_summary, champion_id, role_filter)
+    effective_role = role_filter if role_filter != "ALL" else primary_role.upper()
+    pair_role = role_filter if role_filter != "ALL" else None
     bd = _resolve_blind_for_role(bundle["blind_details"], champion_id, role_filter)
     node: dict[str, Any] = next((n for n in bundle["topo"].get("nodes", []) if n["champion_id"] == champion_id), {})
-    best_synergies, _ = format_champion_pairs(bundle["synergy_df"], champion_id, limit=8)
-    best_vs, worst_vs = format_champion_pairs(bundle["counters_all"], champion_id, limit=8, same_role_only=True)
+    centrality = _resolve_team_fit_for_role(
+        bundle["team_fit_details"], champion_id, role_filter, float(node.get("centrality", 50.0))
+    )
+    best_synergies, _ = format_champion_pairs(bundle["synergy_df"], champion_id, limit=8, my_role=pair_role)
+    best_vs, worst_vs = format_champion_pairs(
+        bundle["counters_all"], champion_id, limit=8, same_role_only=True, my_role=pair_role
+    )
 
     scaling = compute_scaling_curve_from_aggs(min_agg, lvl_agg, dur_agg)
     mastery = compute_mastery_curve_from_summary(_filter_by_role(bundle["mastery_summary"], role_filter), champion_id)
-    effective_role = role_filter if role_filter != "ALL" else primary_role.upper()
 
     return {
         "champion": {
             **ddragon.get_champion(champion_id),
-            "role": primary_role,
+            "role": effective_role,
+            "active_role": role_filter,
             "games": n_games,
             "win_rate": round(wr * 100.0, 2),
             "pick_rate": pick_rate,
@@ -408,7 +480,7 @@ def _compute_champion_detail(champion_id: int, f: QueryFilters, ctx: str, min_ga
             "counter_risk_pct": bd["counter_risk_pct"],
             "true_spread_pct": bd["true_spread_pct"],
             "role_spreads": bd.get("role_spreads", {}),
-            "centrality": node.get("centrality", 50.0),
+            "centrality": centrality,
             "cluster_name": node.get("cluster_name", "Generalist"),
             "fiedler": node.get("fiedler", 0.0),
             "mastery_delta": mastery["mastery_delta"],

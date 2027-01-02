@@ -132,13 +132,6 @@ export function CommandPalette() {
     region: filters.region,
     role: "ALL",
   });
-  const detailQuery = buildQuery({
-    start_date: filters.startDate,
-    end_date: filters.endDate,
-    tier: filters.tier,
-    region: filters.region,
-    role: filters.role,
-  });
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -197,7 +190,7 @@ export function CommandPalette() {
         setFilters((prev) => ({ ...prev, role: item.role }));
         return;
       case "champ":
-        router.push(`/champions/${item.champId}`);
+        router.push(`/champions/${item.champId}?role=${encodeURIComponent(item.role)}`);
         return;
       default: {
         const _exhaustive: never = item;
@@ -208,7 +201,14 @@ export function CommandPalette() {
 
   const prefetchItem = (item: PaletteItem) => {
     if (item.kind === "champ") {
-      schedulePrefetch(`/api/v1/champions/${item.champId}${detailQuery}`, 80);
+      const champQ = buildQuery({
+        start_date: filters.startDate,
+        end_date: filters.endDate,
+        tier: filters.tier,
+        region: filters.region,
+        role: item.role,
+      });
+      schedulePrefetch(`/api/v1/champions/${item.champId}${champQ}`, 80);
     } else if (item.kind === "page" && item.prefetchPath) {
       schedulePrefetch(`${item.prefetchPath}${metaQuery}`, 80);
     }

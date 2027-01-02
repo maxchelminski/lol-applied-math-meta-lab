@@ -369,27 +369,39 @@ def _pooled_role_spreads_from_slices(
     return lam, role_spreads
 
 
-def compute_synergy_team_fit(
+def compute_synergy_team_fit_details(
     synergy_df: pd.DataFrame,
     synergy_role_matrix: dict[tuple[str, str], float] | None = None,
-) -> dict[int, float]:
-    """Role-aware pooled-REML synergy Team Fit (0-100 continuous around role baseline)."""
+) -> dict[int, dict[str, Any]]:
+    """Role-aware pooled-REML synergy Team Fit (0-100) for primary role and every played role."""
     if synergy_df.empty:
         return {}
     cached_mat = synergy_df.attrs.get("role_spread_matrix")
     syn_matrix = synergy_role_matrix or (cached_mat if isinstance(cached_mat, dict) else compute_role_spread_matrix(synergy_df))
     slices, totals = _index_champ_role_slices(synergy_df)
-    out: dict[int, float] = {}
+    out: dict[int, dict[str, Any]] = {}
     for cid, role_map in slices.items():
         role_totals = totals[cid]
         my_role = max(role_totals, key=lambda r: role_totals[r]) if role_totals else "MID"
-        if (role_totals.get(my_role, 0.0) / 4.0) < 50.0:
-            out[cid] = 50.0
-            continue
-        ally_roles = [r for r in ALL_ROLES if r != my_role]
-        lam, _ = _pooled_role_spreads_from_slices(role_map[my_role], my_role, syn_matrix, target_roles=ally_roles)
-        out[cid] = _score_from_lambda(lam)
+        by_role: dict[str, float] = {}
+        for ra_str, rb_slices in role_map.items():
+            if (role_totals.get(ra_str, 0.0) / 4.0) < 50.0:
+                by_role[ra_str] = 50.0
+                continue
+            ally_roles = [r for r in ALL_ROLES if r != ra_str]
+            lam, _ = _pooled_role_spreads_from_slices(rb_slices, ra_str, syn_matrix, target_roles=ally_roles)
+            by_role[ra_str] = _score_from_lambda(lam)
+        out[cid] = {"centrality": by_role.get(my_role, 50.0), "by_role": by_role}
     return out
+
+
+def compute_synergy_team_fit(
+    synergy_df: pd.DataFrame,
+    synergy_role_matrix: dict[tuple[str, str], float] | None = None,
+) -> dict[int, float]:
+    """Role-aware pooled-REML synergy Team Fit (0-100 continuous around role baseline)."""
+    details = compute_synergy_team_fit_details(synergy_df, synergy_role_matrix=synergy_role_matrix)
+    return {cid: float(entry["centrality"]) for cid, entry in details.items()}
 
 
 def _role_blind_entry(
@@ -449,19 +461,47 @@ def compute_blindability_details(
     return out
 
 
+def _filter_champion_pair_rows(
+    pair_df: pd.DataFrame,
+    champion_id: int,
+    *,
+    same_role_only: bool,
+    my_role: str | None,
+) -> pd.DataFrame:
+    sub = pair_df[pair_df["champ_a"] == champion_id].copy()
+    if sub.empty or "role_a" not in sub.columns or "role_b" not in sub.columns:
+        return sub
+    ra = sub["role_a"].astype(str).str.upper()
+    rb = sub["role_b"].astype(str).str.upper()
+    role_key = my_role.upper() if my_role else None
+    if role_key and role_key != "ALL":
+        mask = (ra == role_key) & (rb == role_key if same_role_only else rb != role_key)
+        return sub[mask].copy()
+    return sub[ra == rb].copy() if same_role_only else sub
+
+
 def format_champion_pairs(
     pair_df: pd.DataFrame,
     champion_id: int,
     limit: int = 8,
     same_role_only: bool = False,
+    my_role: str | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     if pair_df.empty:
         return [], []
-    sub = pair_df[pair_df["champ_a"] == champion_id].copy()
-    if same_role_only and "role_a" in sub.columns and "role_b" in sub.columns:
-        sub = sub[sub["role_a"] == sub["role_b"]]
+    sub = _filter_champion_pair_rows(pair_df, champion_id, same_role_only=same_role_only, my_role=my_role)
     if sub.empty:
         return [], []
+
+    role_by_partner: dict[int, str] = {}
+    if "role_b" in sub.columns:
+        top_roles = (
+            sub.groupby(["champ_b", "role_b"], as_index=False)["games"]
+            .sum()
+            .sort_values("games", ascending=False)
+            .drop_duplicates("champ_b")
+        )
+        role_by_partner = {int(r["champ_b"]): str(r["role_b"]).upper() for _, r in top_roles.iterrows()}
 
     sub["_exp_w"] = sub["expected_wr"].astype(float) * sub["games"].astype(float)
     sub["_shrunk_w"] = sub["shrunk_delta"].astype(float) * sub["games"].astype(float)
@@ -486,6 +526,7 @@ def format_champion_pairs(
                 "champion_id": cid,
                 "name": meta["name"],
                 "icon_url": meta["icon_url"],
+                "role": role_by_partner.get(cid),
                 "games": int(r["games"]),
                 "win_rate": round(float(r["raw_wr"]) * 100.0, 2),
                 "expected_wr": round(float(r["expected_wr"]) * 100.0, 2),

@@ -340,32 +340,44 @@ export default function MetaPage() {
                     className="group hover:bg-white/[0.025] transition-colors"
                   >
                     <td className="px-4 py-3">
-                      <Link
-                        href={`/champions/${c.champion_id}`}
-                        onMouseEnter={() => schedulePrefetch(`/api/v1/champions/${c.champion_id}${q}`, 100)}
-                        onMouseLeave={cancelPrefetch}
-                        onTouchStart={() => schedulePrefetch(`/api/v1/champions/${c.champion_id}${q}`, 0)}
-                        className="flex items-center gap-3 min-w-[165px]"
-                      >
-                        {c.icon_url ? (
-                          <img
-                            src={c.icon_url}
-                            alt={c.name}
-                            width={36}
-                            height={36}
-                            loading="lazy"
-                            decoding="async"
-                            className="w-9 h-9 rounded-lg ring-1 ring-white/10 bg-[#141824] object-cover shrink-0"
-                          />
-                        ) : (
-                          <div className="w-9 h-9 rounded-lg ring-1 ring-white/10 bg-[#141824] flex items-center justify-center text-xs font-semibold text-zinc-400 shrink-0">
-                            {c.name.slice(0, 2)}
-                          </div>
-                        )}
-                        <div className="min-w-0 font-medium text-zinc-100 group-hover:text-emerald-300 transition-colors truncate">
-                          {c.name}
-                        </div>
-                      </Link>
+                      {(() => {
+                        const champQuery = buildQuery({
+                          start_date: filters.startDate,
+                          end_date: filters.endDate,
+                          tier: filters.tier,
+                          region: filters.region,
+                          role: c.role,
+                        });
+                        const prefetchPath = `/api/v1/champions/${c.champion_id}${champQuery}`;
+                        return (
+                          <Link
+                            href={`/champions/${c.champion_id}?role=${encodeURIComponent(c.role)}`}
+                            onMouseEnter={() => schedulePrefetch(prefetchPath, 100)}
+                            onMouseLeave={cancelPrefetch}
+                            onTouchStart={() => schedulePrefetch(prefetchPath, 0)}
+                            className="flex items-center gap-3 min-w-[165px]"
+                          >
+                            {c.icon_url ? (
+                              <img
+                                src={c.icon_url}
+                                alt={c.name}
+                                width={36}
+                                height={36}
+                                loading="lazy"
+                                decoding="async"
+                                className="w-9 h-9 rounded-lg ring-1 ring-white/10 bg-[#141824] object-cover shrink-0"
+                              />
+                            ) : (
+                              <div className="w-9 h-9 rounded-lg ring-1 ring-white/10 bg-[#141824] flex items-center justify-center text-xs font-semibold text-zinc-400 shrink-0">
+                                {c.name.slice(0, 2)}
+                              </div>
+                            )}
+                            <div className="min-w-0 font-medium text-zinc-100 group-hover:text-emerald-300 transition-colors truncate">
+                              {c.name}
+                            </div>
+                          </Link>
+                        );
+                      })()}
                     </td>
                     <td className="px-2 py-2.5 text-center">
                       <div
