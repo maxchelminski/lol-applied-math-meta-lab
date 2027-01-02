@@ -820,3 +820,38 @@ def test_gcs_swr_serves_stale_snapshot_immediately_and_refreshes_once(monkeypatc
     assert compute_calls == 1
     assert local_cache.get("k") == fresh_payload
     assert written == [("meta_test.json", fresh_payload)]
+
+
+def test_read_gcs_snapshot_rejects_mismatched_version_and_accepts_current(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import json
+
+    class _FakeBlob:
+        def __init__(self, payload: str) -> None:
+            self._payload = payload
+
+        def download_as_text(self) -> str:
+            return self._payload
+
+    class _FakeBucket:
+        def __init__(self, blobs: dict[str, str]) -> None:
+            self._blobs = blobs
+
+        def blob(self, path: str) -> _FakeBlob:
+            return _FakeBlob(self._blobs[path])
+
+    now = 1_700_000_000.0
+    monkeypatch.setattr(cache_mod.time, "time", lambda: now)
+    fake_bucket = _FakeBucket({
+        "cache/legacy.json": json.dumps({"ts": now - 10.0, "data": {"ok": True}}),
+        "cache/old_v.json": json.dumps({"v": cache_mod.GCS_SNAPSHOT_VERSION - 1, "ts": now - 10.0, "data": {"ok": True}}),
+        "cache/current.json": json.dumps({"v": cache_mod.GCS_SNAPSHOT_VERSION, "ts": now - 15.0, "data": {"ok": True}}),
+    })
+    monkeypatch.setattr(cache_mod, "_get_gcs_bucket", lambda: fake_bucket)
+
+    assert cache_mod.read_gcs_snapshot("legacy.json")[0] is None
+    assert cache_mod.read_gcs_snapshot("old_v.json")[0] is None
+    payload, age = cache_mod.read_gcs_snapshot("current.json")
+    assert payload == {"ok": True}
+    assert age == pytest.approx(15.0)

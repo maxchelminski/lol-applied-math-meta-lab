@@ -122,14 +122,21 @@ def _get_gcs_bucket() -> Any | None:
     return client.bucket(cfg.gcs_bucket)
 
 
+GCS_SNAPSHOT_VERSION = 2
+
+
 def read_gcs_snapshot(blob_name: str) -> tuple[dict[str, Any] | None, float]:
-    """Read a JSON snapshot from gs://<bucket>/cache/<blob_name>. Returns (payload, age_seconds)."""
+    """Read a versioned JSON snapshot from gs://<bucket>/cache/<blob_name>. Returns (payload, age_seconds)."""
     try:
         bucket = _get_gcs_bucket()
         if bucket is None:
             return None, math.inf
         envelope = json.loads(bucket.blob(f"cache/{blob_name}").download_as_text())
-        if not isinstance(envelope, dict) or not isinstance(envelope.get("data"), dict):
+        if (
+            not isinstance(envelope, dict)
+            or envelope.get("v") != GCS_SNAPSHOT_VERSION
+            or not isinstance(envelope.get("data"), dict)
+        ):
             return None, math.inf
         return envelope["data"], max(0.0, time.time() - float(envelope.get("ts", 0.0)))
     except _NotFound:
@@ -145,7 +152,7 @@ def _write_gcs_snapshot(blob_name: str, payload: dict[str, Any]) -> None:
         if bucket is None:
             return
         bucket.blob(f"cache/{blob_name}").upload_from_string(
-            json.dumps({"ts": time.time(), "data": payload}),
+            json.dumps({"v": GCS_SNAPSHOT_VERSION, "ts": time.time(), "data": payload}),
             content_type="application/json",
         )
     except _GCS_WRITE_ERRORS as exc:

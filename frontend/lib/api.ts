@@ -220,7 +220,7 @@ const CLIENT_CACHE_TTL_MS = 120_000;
 const PERSIST_CACHE_TTL_MS = 86_400_000; // 24h for instant reopen SWR
 const PERSIST_CACHE_MAX = 24;
 const CLIENT_CACHE_MAX = 100;
-const PERSIST_PREFIX = "lml_swr:";
+const PERSIST_PREFIX = "lml_swr_v2:";
 const getCache = new Map<string, { expiresAt: number; data: unknown }>();
 const inFlightGets = new Map<string, Promise<unknown>>();
 const pendingListeners = new Set<(count: number) => void>();

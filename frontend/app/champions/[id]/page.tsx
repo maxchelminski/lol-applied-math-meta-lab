@@ -66,6 +66,10 @@ function buildPairLink(
   };
 }
 
+function formatSignedPct(val: number): string {
+  return `${val >= 0 ? "+" : ""}${val.toFixed(2)}%`;
+}
+
 function PairCard({
   title,
   subtitle,
@@ -104,6 +108,7 @@ function PairCard({
               <Link
                 key={r.champion_id}
                 href={href}
+                title={`Raw Δ ${formatSignedPct(r.raw_delta)} · Confidence-adjusted ${formatSignedPct(r.delta)} (${r.games.toLocaleString()} games)`}
                 onMouseEnter={() => schedulePrefetch(prefetchPath, 100)}
                 onMouseLeave={cancelPrefetch}
                 onTouchStart={() => schedulePrefetch(prefetchPath, 0)}
